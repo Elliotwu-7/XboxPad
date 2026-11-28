@@ -145,14 +145,77 @@ enum XboxPlatform {
     }
 
     #if os(macOS)
+    @MainActor private static var savedWindowTitleVisibility: NSWindow.TitleVisibility?
+    @MainActor private static var savedTitlebarTransparent: Bool?
+    @MainActor private static var savedToolbarVisible: Bool?
+    @MainActor private static var savedHadFullSizeContentView: Bool?
+    @MainActor private static weak var chromeModifiedWindow: NSWindow?
+
+    @MainActor
+    static var isKeyWindowFullScreen: Bool {
+        let win = chromeModifiedWindow ?? NSApp.keyWindow ?? NSApp.mainWindow
+        return win?.styleMask.contains(.fullScreen) ?? false
+    }
+
     @MainActor
     static func toggleWindowFullScreen() {
-        NSApp.keyWindow?.toggleFullScreen(nil)
+        (chromeModifiedWindow ?? NSApp.keyWindow ?? NSApp.mainWindow)?.toggleFullScreen(nil)
+    }
+
+    /// Hide macOS window toolbar / titlebar / floating TabView capsule while actively streaming
+    /// so the game fills the window cleanly without top chrome, restoring everything on exit.
+    @MainActor
+    static func setStreamingWindowChromeHidden(_ hidden: Bool) {
+        let targetWindow = hidden
+            ? (NSApp.keyWindow ?? NSApp.mainWindow)
+            : (chromeModifiedWindow ?? NSApp.keyWindow ?? NSApp.mainWindow)
+        guard let window = targetWindow else { return }
+
+        if hidden {
+            if chromeModifiedWindow !== window {
+                savedWindowTitleVisibility = window.titleVisibility
+                savedTitlebarTransparent = window.titlebarAppearsTransparent
+                savedToolbarVisible = window.toolbar?.isVisible
+                savedHadFullSizeContentView = window.styleMask.contains(.fullSizeContentView)
+                chromeModifiedWindow = window
+            }
+            window.toolbar?.isVisible = false
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            if !window.styleMask.contains(.fullSizeContentView) {
+                window.styleMask.insert(.fullSizeContentView)
+            }
+            // Re-apply on the next runloop turn after SwiftUI finishes tearing down TabView's NSToolbar
+            DispatchQueue.main.async { [weak window] in
+                guard let window, chromeModifiedWindow === window else { return }
+                window.toolbar?.isVisible = false
+                window.titleVisibility = .hidden
+                window.titlebarAppearsTransparent = true
+            }
+        } else {
+            if let hadFull = savedHadFullSizeContentView, !hadFull {
+                window.styleMask.remove(.fullSizeContentView)
+            }
+            if let vis = savedWindowTitleVisibility {
+                window.titleVisibility = vis
+            }
+            if let trans = savedTitlebarTransparent {
+                window.titlebarAppearsTransparent = trans
+            }
+            if let tbVis = savedToolbarVisible {
+                window.toolbar?.isVisible = tbVis
+            }
+            savedWindowTitleVisibility = nil
+            savedTitlebarTransparent = nil
+            savedToolbarVisible = nil
+            savedHadFullSizeContentView = nil
+            chromeModifiedWindow = nil
+        }
     }
 
     @MainActor
     static func applyWindowAspectLock(_ locked: Bool) {
-        guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return }
+        guard let window = chromeModifiedWindow ?? NSApp.keyWindow ?? NSApp.mainWindow else { return }
         if locked {
             window.contentAspectRatio = NSSize(width: 16, height: 9)
             let isFullScreen = window.styleMask.contains(.fullScreen)
@@ -355,14 +418,13 @@ extension View {
         #if os(iOS)
         self.fullScreenCover(item: item, content: content)
         #elseif os(macOS)
-        ZStack {
-            self
-                .opacity(item.wrappedValue == nil ? 1 : 0)
-                .allowsHitTesting(item.wrappedValue == nil)
+        Group {
             if let active = item.wrappedValue {
                 content(active)
                     .transition(.opacity)
-                    .zIndex(100)
+                    .toolbar(.hidden, for: .windowToolbar)
+            } else {
+                self
             }
         }
         #endif

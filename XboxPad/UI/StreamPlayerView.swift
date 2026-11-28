@@ -24,6 +24,9 @@ struct StreamPlayerView: View {
     @State private var showSettingsSheet = false
     @State private var isBlackoutDimmerActive = false
     @State private var shutterFlashOpacity: Double = 0
+    #if os(macOS)
+    @State private var isMacWindowFullScreen = false
+    #endif
 
     init(
         target: StreamTarget,
@@ -56,6 +59,14 @@ struct StreamPlayerView: View {
                 && (appState.gamepadManager.telemetry.keyboardConnected || appState.gamepadManager.telemetry.mouseConnected))
         return manualVirtualGamepad
             || (appState.settings.showVirtualControlsWhenNoGamepad && !hasHardwareInput)
+        #endif
+    }
+
+    private var macTopChromeClearance: CGFloat {
+        #if os(macOS)
+        return isMacWindowFullScreen ? 0 : 22
+        #else
+        return 0
         #endif
     }
 
@@ -121,7 +132,7 @@ struct StreamPlayerView: View {
                         }
                         Spacer()
                     }
-                    .padding(.top, showOverlayBar ? (showMoreDrawer ? 196 : 74) : 14)
+                    .padding(.top, (showOverlayBar ? (showMoreDrawer ? 196 : 74) : 14) + macTopChromeClearance)
                     .padding(.horizontal, 16)
                     Spacer()
                 }
@@ -153,7 +164,7 @@ struct StreamPlayerView: View {
             if showOverlayBar || externalDisplay.isRenderingExternally {
                 VStack(spacing: 10) {
                     topControlBar
-                        .padding(.top, 12)
+                        .padding(.top, 12 + macTopChromeClearance)
                         .padding(.horizontal, 16)
 
                     if showKMPanel {
@@ -308,6 +319,8 @@ struct StreamPlayerView: View {
             XboxPlatform.setIdleSleepDisabled(true)
             XboxPlatform.setPreferredLandscapeForStreaming(true)
             #if os(macOS)
+            XboxPlatform.setStreamingWindowChromeHidden(true)
+            isMacWindowFullScreen = XboxPlatform.isKeyWindowFullScreen
             XboxPlatform.applyWindowAspectLock(appState.settings.macLock16x9Window)
             #endif
             syncStreamOverlayFlag()
@@ -334,12 +347,23 @@ struct StreamPlayerView: View {
             XboxPlatform.setPreferredLandscapeForStreaming(false)
             #if os(macOS)
             XboxPlatform.applyWindowAspectLock(false)
+            XboxPlatform.setStreamingWindowChromeHidden(false)
             #endif
             appState.isStreamOverlayOpen = false
             appState.gamepadManager.onToggleOverlayRequested = nil
             externalDisplay.unbindStream(renderer: session.videoRenderer)
             session.stop()
         }
+        #if os(macOS)
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { _ in
+            isMacWindowFullScreen = true
+            XboxPlatform.setStreamingWindowChromeHidden(true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in
+            isMacWindowFullScreen = false
+            XboxPlatform.setStreamingWindowChromeHidden(true)
+        }
+        #endif
         .onChange(of: showOverlayBar) { _ in syncStreamOverlayFlag() }
         .onChange(of: showKMPanel) { _ in syncStreamOverlayFlag() }
         .onChange(of: showSettingsSheet) { _ in syncStreamOverlayFlag() }
