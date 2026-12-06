@@ -1,0 +1,95 @@
+name: Build HarmonyOS NEXT HAP (PC / Tablet / Phone)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'RustCore/**'
+      - 'HarmonyOS/**'
+      - 'scripts/build-rust-ohos.sh'
+      - '.github/workflows/build-harmonyos.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'RustCore/**'
+      - 'HarmonyOS/**'
+      - 'scripts/build-rust-ohos.sh'
+  workflow_dispatch:
+    inputs:
+      include_builtin_relay:
+        description: 'Inject optional built-in STUN/TURN relay secrets'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  build-harmonyos-hap:
+    name: Build HarmonyOS NEXT HAP (arm64-v8a & x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup HarmonyOS Command Line Tools & SDK
+        uses: ErBWs/setup-ohos@v2
+        with:
+          version: 'latest'
+          cache: true
+
+      - name: Setup Rust toolchain (OHOS arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-ohos,x86_64-unknown-linux-ohos
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            RustCore/target/
+          key: ${{ runner.os }}-ohos-cargo-${{ hashFiles('RustCore/Cargo.lock', 'RustCore/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-ohos-cargo-
+          save-always: true
+
+      - name: Run RustCore unit tests
+        working-directory: RustCore
+        run: cargo test -- --nocapture
+
+      - name: Build RustCore static libraries for HarmonyOS (arm64-v8a & x86_64)
+        env:
+          XBOXPAD_BUILTIN_ICE_NODES: ${{ github.event_name == 'workflow_dispatch' && inputs.include_builtin_relay && secrets.XBOXPAD_BUILTIN_ICE_NODES || '' }}
+          XBOXPAD_BUILTIN_TURN_USER: ${{ github.event_name == 'workflow_dispatch' && inputs.include_builtin_relay && secrets.XBOXPAD_BUILTIN_TURN_USER || '' }}
+          XBOXPAD_BUILTIN_TURN_PASS: ${{ github.event_name == 'workflow_dispatch' && inputs.include_builtin_relay && secrets.XBOXPAD_BUILTIN_TURN_PASS || '' }}
+        run: |
+          chmod +x scripts/build-rust-ohos.sh
+          ./scripts/build-rust-ohos.sh
+
+      - name: Optional inject agconnect-services.json from secret
+        if: ${{ secrets.AGCONNECT_SERVICES_JSON_B64 != '' }}
+        env:
+          AGCONNECT_SERVICES_JSON_B64: ${{ secrets.AGCONNECT_SERVICES_JSON_B64 }}
+        run: |
+          echo "$AGCONNECT_SERVICES_JSON_B64" | base64 -d > HarmonyOS/AppScope/resources/rawfile/agconnect-services.json
+          cp HarmonyOS/AppScope/resources/rawfile/agconnect-services.json HarmonyOS/entry/src/main/resources/rawfile/agconnect-services.json
+
+      - name: Install OHPM dependencies and build unsigned Release HAP
+        working-directory: HarmonyOS
+        run: |
+          # Remove local DevEco signingConfig reference so unsigned CI release packaging succeeds cleanly
+          sed -i '/"signingConfig":/d' build-profile.json5
+          ohpm install --all
+          hvigorw assembleHap --mode module -p product=default -p buildMode=release --no-daemon
+          ls -lh entry/build/default/outputs/default/
+
+      - name: Upload HarmonyOS Unsigned HAP Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Xboxpad-HarmonyOS-unsigned-hap
+          path: HarmonyOS/entry/build/default/outputs/default/*.hap
+          retention-days: 30

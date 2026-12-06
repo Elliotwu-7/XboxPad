@@ -1,0 +1,9 @@
+[package]
+name = "nix"
+version = "0.26.4"
+edition = "2021"
+license = "MIT"
+description = "Minimal OHOS-compatible nix::ifaddrs / nix::sys::socket shim for webrtc-util 0.17.2"
+
+[dependencies]
+libc = "0.2"

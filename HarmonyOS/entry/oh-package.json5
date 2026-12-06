@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "1.0.53",
+  "description": "Xboxpad entry module for HarmonyOS PC (2in1), Tablet, and Phone.",
+  "main": "",
+  "author": "Xboxpad",
+  "license": "AGPL-3.0-only",
+  "dependencies": {
+    "libxboxpad_ohos.so": "file:./src/main/cpp/types/libxboxpad_ohos"
+  }
+}

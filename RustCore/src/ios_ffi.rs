@@ -393,17 +393,11 @@ fn build_session_config(
     if trimmed_ice.eq_ignore_ascii_case("off") {
         // Explicitly disabled by user
     } else if trimmed_ice.is_empty() || trimmed_ice.eq_ignore_ascii_case("builtin") {
-        // Optional compile-time injected relay nodes (used only by official OTA builds;
+        // Optional compile-time sealed relay nodes (per-build obfuscated in build.rs;
         // empty in open-source builds unless configured via build environment variables).
-        if let Some(builtin_nodes) = option_env!("XBOXPAD_BUILTIN_ICE_NODES") {
-            let builtin_user = option_env!("XBOXPAD_BUILTIN_TURN_USER")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let builtin_pass = option_env!("XBOXPAD_BUILTIN_TURN_PASS")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+        if let Some(builtin_nodes) = unseal_builtin_str(BUILTIN_RELAY_NODES_SEALED, 1) {
+            let builtin_user = unseal_builtin_str(BUILTIN_RELAY_USER_SEALED, 2);
+            let builtin_pass = unseal_builtin_str(BUILTIN_RELAY_PASS_SEALED, 3);
             for raw_entry in builtin_nodes.split(|c| c == ',' || c == ';' || c == '\n') {
                 let entry = raw_entry.trim();
                 if entry.is_empty() {
@@ -508,11 +502,30 @@ fn build_session_config(
     })
 }
 
+include!(concat!(env!("OUT_DIR"), "/builtin_relay_sealed.rs"));
+
+fn unseal_builtin_str(sealed: &[u8], domain: u8) -> Option<String> {
+    if !BUILTIN_RELAY_PRESENT || sealed.is_empty() {
+        return None;
+    }
+    let bytes: Vec<u8> = sealed
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| {
+            let k = BUILTIN_RELAY_KEY[(i.wrapping_mul(7).wrapping_add(domain as usize)) % BUILTIN_RELAY_KEY.len()];
+            let salt = (i as u8).wrapping_mul(31).wrapping_add(domain.wrapping_mul(17));
+            b ^ k ^ salt
+        })
+        .collect();
+    String::from_utf8(bytes)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 #[no_mangle]
 pub extern "C" fn xboxpad_has_builtin_ice() -> bool {
-    option_env!("XBOXPAD_BUILTIN_ICE_NODES")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false)
+    BUILTIN_RELAY_PRESENT && !BUILTIN_RELAY_NODES_SEALED.is_empty()
 }
 
 #[no_mangle]
@@ -770,10 +783,126 @@ pub extern "C" fn xboxpad_send_keyboard(
     }
 }
 
+fn build_smartglass_power_on_packet(live_id: &str) -> Option<Vec<u8>> {
+    let cleaned = live_id.trim().to_ascii_uppercase();
+    if cleaned.is_empty() || !cleaned.is_ascii() || cleaned.len() > 64 {
+        return None;
+    }
+    let id_bytes = cleaned.as_bytes();
+    let mut payload = Vec::with_capacity(id_bytes.len() + 3);
+    payload.push(0x00);
+    payload.push(id_bytes.len() as u8);
+    payload.extend_from_slice(id_bytes);
+    payload.push(0x00);
+
+    let payload_len = payload.len() as u16;
+    let mut packet = Vec::with_capacity(6 + payload.len());
+    packet.push(0xDD);
+    packet.push(0x02);
+    packet.push((payload_len >> 8) as u8);
+    packet.push((payload_len & 0xFF) as u8);
+    packet.push(0x00);
+    packet.push(0x00);
+    packet.extend_from_slice(&payload);
+    Some(packet)
+}
+
+#[cfg(unix)]
+fn collect_ipv4_broadcast_targets() -> Vec<std::net::Ipv4Addr> {
+    let mut targets = vec![std::net::Ipv4Addr::BROADCAST];
+    let mut ifaddr_ptr: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut ifaddr_ptr) } != 0 || ifaddr_ptr.is_null() {
+        return targets;
+    }
+    let mut current = ifaddr_ptr;
+    while !current.is_null() {
+        let ifa = unsafe { &*current };
+        let flags = ifa.ifa_flags as i32;
+        let is_up = (flags & libc::IFF_UP) != 0;
+        let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
+        let has_broadcast = (flags & libc::IFF_BROADCAST) != 0;
+        if is_up
+            && !is_loopback
+            && has_broadcast
+            && !ifa.ifa_addr.is_null()
+            && !ifa.ifa_netmask.is_null()
+        {
+            let addr = unsafe { &*ifa.ifa_addr };
+            let mask = unsafe { &*ifa.ifa_netmask };
+            if addr.sa_family == libc::AF_INET as libc::sa_family_t
+                && mask.sa_family == libc::AF_INET as libc::sa_family_t
+            {
+                let sin_addr = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                let sin_mask = unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in) };
+                let ip_u32 = u32::from_be(sin_addr.sin_addr.s_addr);
+                let mask_u32 = u32::from_be(sin_mask.sin_addr.s_addr);
+                let bcast = std::net::Ipv4Addr::from(ip_u32 | !mask_u32);
+                if !bcast.is_unspecified() && !targets.contains(&bcast) {
+                    targets.push(bcast);
+                }
+            }
+        }
+        current = ifa.ifa_next;
+    }
+    unsafe { libc::freeifaddrs(ifaddr_ptr) };
+    targets
+}
+
+#[cfg(not(unix))]
+fn collect_ipv4_broadcast_targets() -> Vec<std::net::Ipv4Addr> {
+    vec![std::net::Ipv4Addr::BROADCAST]
+}
+
+/// Send native Xbox SmartGlass Power-On (`0xDD02`) UDP port 5050 LAN wake burst.
+/// Returns 0 if dispatched cleanly, non-zero on invalid LiveID.
+#[no_mangle]
+pub extern "C" fn xboxpad_wake_console_lan(live_id: *const c_char) -> i32 {
+    let id_str = unsafe { cstr_to_string(live_id) };
+    let Some(packet) = build_smartglass_power_on_packet(&id_str) else {
+        return -1;
+    };
+    std::thread::spawn(move || {
+        let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+            crate::nano_log!("local SmartGlass wake failed: UdpSocket::bind error");
+            return;
+        };
+        let _ = sock.set_broadcast(true);
+        let targets = collect_ipv4_broadcast_targets();
+        crate::nano_log!(
+            "local SmartGlass UDP 5050 wake burst targets={} liveIdLen={}",
+            targets.len(),
+            id_str.trim().len()
+        );
+        for attempt in 0..5 {
+            for ip in &targets {
+                let _ = sock.send_to(&packet, (*ip, 5050));
+            }
+            if attempt < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(180));
+            }
+        }
+    });
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::channels::InputPacket;
+
+    #[test]
+    fn smartglass_power_on_packet_matches_xbox_udp_5050_spec() {
+        let pkt = build_smartglass_power_on_packet("fd0012345678abcd").expect("valid live id");
+        assert_eq!(pkt[0], 0xDD);
+        assert_eq!(pkt[1], 0x02);
+        // payload = 0x00 + len(16) + 16 ascii bytes + 0x00 = 19 bytes
+        assert_eq!(u16::from_be_bytes([pkt[2], pkt[3]]), 19);
+        assert_eq!(pkt[6], 0x00);
+        assert_eq!(pkt[7], 16);
+        assert_eq!(&pkt[8..24], b"FD0012345678ABCD");
+        assert_eq!(pkt[24], 0x00);
+        assert!(build_smartglass_power_on_packet("   ").is_none());
+    }
 
     #[test]
     fn ffi_input_frame_preserves_axes_and_y_inversion_contract() {

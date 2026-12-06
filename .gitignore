@@ -16,5 +16,29 @@ RustCore/target/
 .env.deploy.local
 *.local.env
 
+# HarmonyOS build outputs & private AppGallery Connect / signing files (never commit)
+.hvigor/
+HarmonyOS/.hvigor/
+HarmonyOS/.idea/
+HarmonyOS/.sign/
+HarmonyOS/.clangd
+HarmonyOS/.clang-tidy
+HarmonyOS/oh_modules/
+HarmonyOS/build/
+HarmonyOS/entry/build/
+HarmonyOS/entry/oh_modules/
+HarmonyOS/entry/.cxx/
+HarmonyOS/entry/src/main/cpp/libs/
+HarmonyOS/local.properties
+**/agconnect-services.json
+HarmonyOS/signing/
+*.p12
+*.p7b
+*.cer
+*.csr
+*.hap
+*.hsp
+*.app
+
 # macOS
 .DS_Store

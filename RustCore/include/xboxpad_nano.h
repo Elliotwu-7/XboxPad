@@ -186,6 +186,9 @@ int32_t xboxpad_send_keyboard(
     bool pressed
 );
 
+/// Send native Xbox SmartGlass Power-On (0xDD02) UDP 5050 LAN wake burst for the console LiveID.
+int32_t xboxpad_wake_console_lan(const char *live_id);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,0 +1,6 @@
+{
+  "name": "libxboxpad_ohos.so",
+  "types": "./index.d.ts",
+  "version": "1.0.53",
+  "description": "Native N-API bridge for Xboxpad RustCore WebRTC engine, OH_VideoDecoder, and OHAudio Opus pipeline."
+}

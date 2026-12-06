@@ -1643,6 +1643,46 @@ fn apply_probe_qos(fd: std::os::unix::io::RawFd, is_ipv6: bool) -> bool {
     rc_svc == 0
 }
 
+/// Apply Interactive Video QoS on Linux / HarmonyOS (OHOS):
+/// - `IP_TOS` / `IPV6_TCLASS` = `0x88` (DSCP AF41 -> Wi-Fi WMM AC_VI)
+/// - `SO_PRIORITY = 5` (unprivileged interactive video queue priority)
+#[cfg(target_os = "linux")]
+fn apply_probe_qos(fd: std::os::unix::io::RawFd, is_ipv6: bool) -> bool {
+    let dscp: libc::c_int = 0x88; // DSCP AF41 (Interactive Video)
+    let rc_dscp = if is_ipv6 {
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_TCLASS,
+                &dscp as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        }
+    } else {
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                libc::IP_TOS,
+                &dscp as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        }
+    };
+    let prio: libc::c_int = 5; // WMM AC_VI unprivileged max priority (0..6)
+    let rc_prio = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PRIORITY,
+            &prio as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    rc_dscp == 0 || rc_prio == 0
+}
+
 /// Measures exact 1-RTT via QoS-marked TCP SYN -> SYN-ACK (or immediate TCP RST `ConnectionRefused`).
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 fn measure_tcp_rtt(addr: SocketAddr) -> Option<u64> {
@@ -2139,9 +2179,9 @@ fn apply_low_latency_udp_tuning(fd: std::os::unix::io::RawFd, is_ipv6: bool) -> 
         }
     }
 
-    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "linux"))]
     let applied_qos = apply_probe_qos(fd, is_ipv6);
-    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "linux")))]
     let applied_qos = false;
 
     (applied_rcv, applied_snd, applied_qos)

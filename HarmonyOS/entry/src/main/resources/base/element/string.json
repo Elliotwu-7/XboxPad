@@ -1,0 +1,20 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Xboxpad 原生 Xbox 远程串流与云游戏加速客户端（支持鸿蒙 PC / 平板 / 手机）"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Xboxpad 主入口"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Xboxpad"
+    },
+    {
+      "name": "bluetooth_permission_reason",
+      "value": "用于扫描、配对并显示蓝牙游戏手柄的连接状态与电量"
+    }
+  ]
+}
