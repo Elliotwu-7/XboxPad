@@ -35,7 +35,7 @@ jobs:
       - name: Setup HarmonyOS Command Line Tools & SDK
         uses: ErBWs/setup-ohos@v2
         with:
-          version: 'latest'
+          version: '26.0.0.821'
           cache: true
 
       - name: Setup Rust toolchain (OHOS arm64 + x86_64)
