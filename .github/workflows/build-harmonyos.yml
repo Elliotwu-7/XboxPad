@@ -71,12 +71,13 @@ jobs:
           ./scripts/build-rust-ohos.sh
 
       - name: Optional inject agconnect-services.json from secret
-        if: ${{ secrets.AGCONNECT_SERVICES_JSON_B64 != '' }}
         env:
           AGCONNECT_SERVICES_JSON_B64: ${{ secrets.AGCONNECT_SERVICES_JSON_B64 }}
         run: |
-          echo "$AGCONNECT_SERVICES_JSON_B64" | base64 -d > HarmonyOS/AppScope/resources/rawfile/agconnect-services.json
-          cp HarmonyOS/AppScope/resources/rawfile/agconnect-services.json HarmonyOS/entry/src/main/resources/rawfile/agconnect-services.json
+          if [ -n "${AGCONNECT_SERVICES_JSON_B64:-}" ]; then
+            echo "$AGCONNECT_SERVICES_JSON_B64" | base64 -d > HarmonyOS/AppScope/resources/rawfile/agconnect-services.json
+            cp HarmonyOS/AppScope/resources/rawfile/agconnect-services.json HarmonyOS/entry/src/main/resources/rawfile/agconnect-services.json
+          fi
 
       - name: Install OHPM dependencies and build unsigned Release HAP
         working-directory: HarmonyOS
