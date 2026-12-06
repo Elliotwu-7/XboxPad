@@ -13,6 +13,7 @@ import {
   HardwareCapabilitiesInfo,
   LiveStreamStats,
   NetworkStackMode,
+  RelayNodeProbe,
   StreamTarget,
   StreamingTokenBundle,
   VideoAspectMode,
@@ -63,6 +64,40 @@ export class StreamSessionManager {
       return xboxpadNative.hasBuiltInRelay();
     } catch (_) {
       return false;
+    }
+  }
+
+  static async probeRelayNodes(customIceUrl: string = ''): Promise<Array<RelayNodeProbe>> {
+    try {
+      const rawJson: string = await xboxpadNative.probeRelayNodesJson(customIceUrl);
+      const parsed: Object = JSON.parse(rawJson) as Object;
+      if (!Array.isArray(parsed)) {
+        return [];
+      }
+      const out: Array<RelayNodeProbe> = [];
+      for (let i = 0; i < parsed.length; i++) {
+        const item = parsed[i] as Record<string, Object>;
+        if (!item) {
+          continue;
+        }
+        const idxVal = typeof item['index'] === 'number' ? item['index'] as number : (i + 1);
+        const locVal = typeof item['location'] === 'string' ? item['location'] as string : `加速节点 #${idxVal}`;
+        const rttVal = typeof item['rttMs'] === 'number' ? item['rttMs'] as number : -1;
+        const reachVal = item['reachable'] === true;
+        const builtInVal = item['isBuiltIn'] !== false;
+        const transVal = typeof item['transport'] === 'string' ? item['transport'] as string : '';
+        out.push({
+          index: idxVal,
+          location: locVal,
+          rttMs: rttVal,
+          reachable: reachVal,
+          isBuiltIn: builtInVal,
+          transport: transVal
+        });
+      }
+      return out;
+    } catch (_) {
+      return [];
     }
   }
 

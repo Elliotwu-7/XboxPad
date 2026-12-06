@@ -7,6 +7,7 @@ import {
   HuaweiAccountProfile,
   LatencyProfile,
   NetworkStackMode,
+  RelayNodeProbe,
   StreamResolution,
   VideoAspectMode,
   VideoHdrToneMode,
@@ -110,6 +111,8 @@ export struct SettingsView {
     nativeVSyncAvailable: true,
     displayRefreshHz: 60
   };
+  @Prop relayNodes: Array<RelayNodeProbe> = [];
+  @Prop isProbingRelays: boolean = false;
 
   @State iceUrlDraft: string = '';
   @State iceUserDraft: string = '';
@@ -137,6 +140,119 @@ export struct SettingsView {
     this.iceUserDraft = this.settings.customIceUser;
     this.icePassDraft = this.settings.customIcePass;
     this.customRelayEnabled = this.settings.customIceUrl.trim().length > 0;
+    if (this.relayNodes.length === 0) {
+      this.store.refreshRelayNodes(false);
+    }
+  }
+
+  private latencyDotColor(node: RelayNodeProbe): string {
+    if (!node.reachable || node.rttMs <= 0) {
+      return XboxTheme.TEXT_MUTED;
+    }
+    if (node.rttMs <= 50) {
+      return XboxTheme.EMERALD_BRIGHT;
+    }
+    if (node.rttMs <= 120) {
+      return XboxTheme.WARNING;
+    }
+    return XboxTheme.DANGER;
+  }
+
+  private latencyText(node: RelayNodeProbe): string {
+    if (!node.reachable || node.rttMs <= 0) {
+      return '超时';
+    }
+    return `${node.rttMs} ms`;
+  }
+
+  @Builder
+  RelayNodesStatusBlock() {
+    Column({ space: 8 }) {
+      Row({ space: 8 }) {
+        Text(this.settings.customIceUrl.trim().length > 0 ? '当前自建节点' : '加速节点状态')
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(XboxTheme.TEXT_SECONDARY)
+          .layoutWeight(1)
+
+        Row({ space: 5 }) {
+          if (this.isProbingRelays) {
+            LoadingProgress()
+              .width(13)
+              .height(13)
+              .color(XboxTheme.EMERALD_BRIGHT)
+            Text('测速中')
+              .fontSize(12)
+              .fontColor(XboxTheme.EMERALD_BRIGHT)
+          } else {
+            SymbolGlyph($r('sys.symbol.arrow_clockwise'))
+              .fontSize(13)
+              .fontColor([XboxTheme.TEXT_SECONDARY])
+            Text('测速')
+              .fontSize(12)
+              .fontColor(XboxTheme.TEXT_SECONDARY)
+          }
+        }
+        .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+        .backgroundColor(XboxTheme.SURFACE_ELEVATED)
+        .borderRadius(12)
+        .onClick(() => {
+          if (!this.isProbingRelays) {
+            this.store.refreshRelayNodes(true);
+          }
+        })
+      }
+      .width('100%')
+
+      if (this.relayNodes.length === 0) {
+        Text(this.isProbingRelays ? '正在检测节点位置与延迟...' : '点击右侧测速查看节点位置与延迟')
+          .fontSize(12)
+          .fontColor(XboxTheme.TEXT_MUTED)
+          .width('100%')
+          .padding({ top: 2, bottom: 2 })
+      } else {
+        ForEach(this.relayNodes, (node: RelayNodeProbe) => {
+          Row({ space: 10 }) {
+            Column()
+              .width(8)
+              .height(8)
+              .borderRadius(4)
+              .backgroundColor(this.latencyDotColor(node))
+
+            Text(node.location)
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(XboxTheme.TEXT_PRIMARY)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+
+            if (node.transport.length > 0) {
+              Text(node.transport)
+                .fontSize(10)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(XboxTheme.TEXT_SECONDARY)
+                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                .backgroundColor('#14FFFFFF')
+                .borderRadius(6)
+            }
+
+            Text(this.latencyText(node))
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.latencyDotColor(node))
+              .constraintSize({ minWidth: 52 })
+              .textAlign(TextAlign.End)
+          }
+          .width('100%')
+          .padding({ left: 12, right: 12, top: 9, bottom: 9 })
+          .backgroundColor(XboxTheme.SURFACE_MUTED)
+          .borderRadius(12)
+        }, (node: RelayNodeProbe) => `${node.index}_${node.location}_${node.rttMs}`)
+      }
+    }
+    .width('100%')
+    .padding({ left: 16, right: 16, top: 4, bottom: 14 })
   }
 
   private isCompactLandscape(): boolean {
@@ -737,6 +853,13 @@ export struct SettingsView {
               }
             )
 
+            if (this.settings.useBuiltInRelay && this.settings.customIceUrl.trim().length === 0) {
+              this.RelayNodesStatusBlock()
+            }
+
+            this.InsetDivider()
+          } else if (this.settings.customIceUrl.trim().length > 0) {
+            this.RelayNodesStatusBlock()
             this.InsetDivider()
           }
 
@@ -812,6 +935,10 @@ export struct SettingsView {
                 .onClick(() => {
                   this.saveRelayConfig();
                 })
+
+              if (this.settings.customIceUrl.trim().length > 0 && StreamSessionManager.hasBuiltInRelay()) {
+                this.RelayNodesStatusBlock()
+              }
             }
             .width('100%')
             .padding({ left: 16, right: 16, top: 2, bottom: 14 })

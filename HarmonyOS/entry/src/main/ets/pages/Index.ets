@@ -6,6 +6,7 @@ import {
   DeviceCodeInfo,
   HardwareCapabilitiesInfo,
   HuaweiAccountProfile,
+  RelayNodeProbe,
   StreamTarget,
   XboxConsole
 } from '../model/XboxModels';
@@ -98,6 +99,8 @@ struct Index {
     nativeVSyncAvailable: true,
     displayRefreshHz: 60
   };
+  @State relayNodes: Array<RelayNodeProbe> = [];
+  @State isProbingRelays: boolean = false;
 
   private store: AppStore = AppStore.getInstance();
   private lastToast: string = '';
@@ -135,6 +138,8 @@ struct Index {
     this.errorMessage = this.store.errorMessage;
     this.settings = this.store.settings.clone();
     this.hardwareCaps = this.store.hardwareCaps;
+    this.relayNodes = this.store.relayNodes.slice();
+    this.isProbingRelays = this.store.isProbingRelays;
 
     if (this.store.toastMessage.length > 0 && this.store.toastMessage !== this.lastToast) {
       this.lastToast = this.store.toastMessage;
@@ -447,6 +452,7 @@ struct Index {
           gamertag: this.gamertag,
           customIceUrl: this.settings.customIceUrl,
           useBuiltInRelay: this.settings.useBuiltInRelay,
+          relayNodes: this.relayNodes,
           isSynced: this.huaweiProfile !== null,
           topSafePadding: this.activeTopInset(),
           bottomSafePadding: this.activeBottomInset(),
@@ -492,6 +498,8 @@ struct Index {
           syncStatusMessage: this.syncStatusMessage,
           gamertag: this.gamertag,
           hardwareCaps: this.hardwareCaps,
+          relayNodes: this.relayNodes,
+          isProbingRelays: this.isProbingRelays,
           topSafePadding: this.activeTopInset(),
           bottomSafePadding: this.activeBottomInset()
         })

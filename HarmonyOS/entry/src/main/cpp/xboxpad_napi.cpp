@@ -1107,6 +1107,90 @@ napi_value GetPhysicalGamepadState(napi_env env, napi_callback_info info) {
     return CreateInputFrameJsObject(env, frame);
 }
 
+// --- Async Zero-Leak Relay Node Probe (STUN UDP/TCP + TLS GeoIP) ---
+
+struct ProbeRelayAsyncContext {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string customIceUrl;
+    std::string resultJson = "[]";
+};
+
+void ExecuteProbeRelayWork(napi_env env, void* data) {
+    (void)env;
+    auto* ctx = reinterpret_cast<ProbeRelayAsyncContext*>(data);
+    if (ctx == nullptr) {
+        return;
+    }
+    const char* arg = ctx->customIceUrl.empty() ? nullptr : ctx->customIceUrl.c_str();
+    char* rawJson = xboxpad_probe_relay_nodes_json(arg);
+    if (rawJson != nullptr) {
+        ctx->resultJson = rawJson;
+        xboxpad_free_string(rawJson);
+    } else {
+        ctx->resultJson = "[]";
+    }
+}
+
+void CompleteProbeRelayWork(napi_env env, napi_status status, void* data) {
+    std::unique_ptr<ProbeRelayAsyncContext> ctx(reinterpret_cast<ProbeRelayAsyncContext*>(data));
+    if (!ctx) {
+        return;
+    }
+    napi_value result = nullptr;
+    if (status == napi_ok) {
+        napi_create_string_utf8(env, ctx->resultJson.c_str(), ctx->resultJson.size(), &result);
+        napi_resolve_deferred(env, ctx->deferred, result);
+    } else {
+        napi_create_string_utf8(env, "[]", 2, &result);
+        napi_resolve_deferred(env, ctx->deferred, result);
+    }
+    if (ctx->work != nullptr) {
+        napi_delete_async_work(env, ctx->work);
+    }
+}
+
+napi_value ProbeRelayNodesJson(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+
+    auto* ctx = new ProbeRelayAsyncContext();
+    if (argc >= 1 && argv[0] != nullptr) {
+        napi_valuetype type = napi_undefined;
+        if (napi_typeof(env, argv[0], &type) == napi_ok && type == napi_string) {
+            size_t len = 0;
+            napi_get_value_string_utf8(env, argv[0], nullptr, 0, &len);
+            ctx->customIceUrl.assign(len, '\0');
+            size_t copied = 0;
+            napi_get_value_string_utf8(env, argv[0], ctx->customIceUrl.data(), len + 1, &copied);
+            ctx->customIceUrl.resize(copied);
+        }
+    }
+
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value resourceName = nullptr;
+    napi_create_string_utf8(env, "ProbeRelayNodes", NAPI_AUTO_LENGTH, &resourceName);
+    if (napi_create_async_work(
+            env,
+            nullptr,
+            resourceName,
+            ExecuteProbeRelayWork,
+            CompleteProbeRelayWork,
+            ctx,
+            &ctx->work
+        ) != napi_ok) {
+        napi_value emptyArr = nullptr;
+        napi_create_string_utf8(env, "[]", 2, &emptyArr);
+        napi_resolve_deferred(env, ctx->deferred, emptyArr);
+        delete ctx;
+        return promise;
+    }
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
 } // namespace
 
 EXTERN_C_START
@@ -1132,6 +1216,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"initPhysicalGamepads", nullptr, InitPhysicalGamepads, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"refreshPhysicalGamepads", nullptr, RefreshPhysicalGamepads, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getPhysicalGamepadState", nullptr, GetPhysicalGamepadState, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"probeRelayNodesJson", nullptr, ProbeRelayNodesJson, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
 
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);

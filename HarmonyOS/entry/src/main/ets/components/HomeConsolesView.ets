@@ -1,5 +1,5 @@
 import { XboxTheme } from '../common/Theme';
-import { StreamTarget, XboxConsole } from '../model/XboxModels';
+import { RelayNodeProbe, StreamTarget, XboxConsole } from '../model/XboxModels';
 import { StreamSessionManager } from '../services/StreamSessionManager';
 import { AppStore } from '../store/AppStore';
 
@@ -14,6 +14,7 @@ export struct HomeConsolesView {
   @Prop gamertag: string = '';
   @Prop customIceUrl: string = '';
   @Prop useBuiltInRelay: boolean = true;
+  @Prop relayNodes: Array<RelayNodeProbe> = [];
   @Prop isSynced: boolean = false;
   @Prop topSafePadding: number = 0;
   @Prop bottomSafePadding: number = 0;
@@ -40,6 +41,15 @@ export struct HomeConsolesView {
   }
 
   private accelModeBadge(): string {
+    if (this.relayNodes.length > 0 && (this.customIceUrl.trim().length > 0 || this.useBuiltInRelay)) {
+      const best = this.relayNodes[0];
+      if (best.reachable && best.rttMs > 0) {
+        return `${best.location} ${best.rttMs}ms`;
+      }
+      if (best.location.length > 0) {
+        return best.location;
+      }
+    }
     if (this.customIceUrl.trim().length > 0) {
       return '自建中继加速';
     }

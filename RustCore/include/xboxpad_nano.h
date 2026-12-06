@@ -135,6 +135,15 @@ typedef struct XboxPadCallbacks {
 /// Returns true if this binary was compiled with optional built-in STUN/TURN relay nodes.
 bool xboxpad_has_builtin_ice(void);
 
+/// Probes built-in sealed relay nodes (or custom_ice_url when non-empty) via RFC 5389 STUN UDP
+/// (with TCP fallback) and TLS GeoIP. Returns a newly allocated JSON array string containing ONLY
+/// safe display fields (index, location, rttMs, reachable, isBuiltIn, transport) with zero IPs,
+/// hostnames, ports, or credentials. Must be freed with xboxpad_free_string().
+char *xboxpad_probe_relay_nodes_json(const char *custom_ice_url);
+
+/// Frees a C string previously returned by RustCore (e.g. xboxpad_probe_relay_nodes_json).
+void xboxpad_free_string(char *ptr);
+
 /// Create a new streaming engine handle. Must be destroyed with xboxpad_destroy.
 XboxPadHandle *xboxpad_create(XboxPadCallbacks callbacks);
 

@@ -228,6 +228,15 @@ export interface HardwareCapabilitiesInfo {
   displayRefreshHz: number;
 }
 
+export interface RelayNodeProbe {
+  index: number;
+  location: string;
+  rttMs: number;
+  reachable: boolean;
+  isBuiltIn: boolean;
+  transport: string;
+}
+
 export class AppSettings {
   resolution: number = StreamResolution.P1080_HQ;
   latencyProfileMs: number = LatencyProfile.LOW;

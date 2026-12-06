@@ -9,6 +9,7 @@ import {
   DeviceCodeInfo,
   HardwareCapabilitiesInfo,
   HuaweiAccountProfile,
+  RelayNodeProbe,
   StreamTarget,
   XboxConsole,
   resolveStreamingBaseUri
@@ -80,6 +81,8 @@ export class AppStore {
     nativeVSyncAvailable: true,
     displayRefreshHz: 60
   };
+  relayNodes: Array<RelayNodeProbe> = [];
+  isProbingRelays: boolean = false;
   activeStreamTarget: StreamTarget | null = null;
 
   private abilityContext: common.UIAbilityContext | null = null;
@@ -143,6 +146,7 @@ export class AppStore {
     this.physicalGamepadService.start();
     this.hardwareCaps = StreamSessionManager.getHardwareCapabilities();
     this.streamManager.applyVideoEnhancement(this.settings);
+    this.refreshRelayNodes(false);
     this.huaweiProfile = this.store.loadHuaweiProfile();
     this.gamertag = this.store.loadGamertag();
     this.lastSyncAtMs = this.store.loadLastSyncMs();
@@ -553,9 +557,38 @@ export class AppStore {
     }
   }
 
+  async refreshRelayNodes(force: boolean = true): Promise<void> {
+    const customUrl = this.settings.customIceUrl.trim();
+    const shouldProbe = customUrl.length > 0 || (this.settings.useBuiltInRelay && StreamSessionManager.hasBuiltInRelay());
+    if (!shouldProbe) {
+      if (this.relayNodes.length > 0) {
+        this.relayNodes = [];
+        this.emit();
+      }
+      return;
+    }
+    if (this.isProbingRelays) {
+      return;
+    }
+    if (!force && this.relayNodes.length > 0) {
+      return;
+    }
+    this.isProbingRelays = true;
+    this.emit();
+    try {
+      const targetArg = customUrl.length > 0 ? customUrl : '';
+      this.relayNodes = await StreamSessionManager.probeRelayNodes(targetArg);
+    } finally {
+      this.isProbingRelays = false;
+      this.emit();
+    }
+  }
+
   // --- Settings & Favorites ---
 
   updateSettings(newSettings: AppSettings): void {
+    const prevCustom = this.settings.customIceUrl.trim();
+    const prevBuiltIn = this.settings.useBuiltInRelay;
     this.settings = newSettings.clone();
     this.store.saveSettings(this.settings);
     const unionId = this.huaweiProfile ? this.huaweiProfile.unionId : '';
@@ -563,6 +596,9 @@ export class AppStore {
     this.inputController.updateSettings(this.settings);
     this.streamManager.applyVideoEnhancement(this.settings);
     this.emit();
+    if (prevCustom !== this.settings.customIceUrl.trim() || prevBuiltIn !== this.settings.useBuiltInRelay) {
+      this.refreshRelayNodes(true);
+    }
   }
 
   toggleFavoriteGame(productId: string): void {

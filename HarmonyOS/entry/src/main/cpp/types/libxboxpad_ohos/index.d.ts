@@ -158,6 +158,7 @@ export interface NativePhysicalGamepadInitResult {
 }
 
 export const hasBuiltInRelay: () => boolean;
+export const probeRelayNodesJson: (customIceUrl?: string) => Promise<string>;
 export const getHardwareCapabilities: () => NativeHardwareCapabilities;
 export const updateVideoEnhancement: (config: NativeVideoEnhancementConfig) => void;
 export const runHardwareSelfTest: () => NativeHardwareSelfTestReport;
