@@ -150,6 +150,12 @@ object XboxPadNative {
 
     fun requestKeyframe(): Int = if (isLoaded) nativeRequestKeyframe() else -100
 
+    fun setLiveBitrateKbps(kbps: Int): Int =
+        if (isLoaded) nativeSetLiveBitrateKbps(kbps.coerceAtLeast(0)) else -100
+
+    fun setLiveVideoDelayMs(delayMs: Int): Int =
+        if (isLoaded) nativeSetLiveVideoDelayMs(delayMs.coerceAtLeast(0)) else -100
+
     fun setGamepadConnected(gamepadIndex: Int, connected: Boolean): Int =
         if (isLoaded) nativeSetGamepadConnected(gamepadIndex, connected) else -100
 
@@ -262,6 +268,8 @@ object XboxPadNative {
         rightTrigger: Float
     ): Int
     private external fun nativeRequestKeyframe(): Int
+    private external fun nativeSetLiveBitrateKbps(kbps: Int): Int
+    private external fun nativeSetLiveVideoDelayMs(delayMs: Int): Int
     private external fun nativeSetGamepadConnected(gamepadIndex: Int, connected: Boolean): Int
     private external fun nativeSendMouse(
         x: Int,

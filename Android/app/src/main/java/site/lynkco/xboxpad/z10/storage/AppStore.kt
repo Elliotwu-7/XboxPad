@@ -102,9 +102,9 @@ class AppStore(context: Context) {
                 }
             }
             AppSettings(
-                resolution = obj.optInt("resolution", StreamResolution.P1080_HQ),
-                maxBitrateMbps = obj.optInt("maxBitrateMbps", 24).coerceIn(4, 60),
-                maxVideoDelayMs = obj.optInt("maxVideoDelayMs", 80).coerceIn(60, 220),
+                resolution = obj.optInt("resolution", StreamResolution.P1080),
+                maxBitrateMbps = obj.optInt("maxBitrateMbps", 12).coerceIn(4, 60),
+                maxVideoDelayMs = obj.optInt("maxVideoDelayMs", 140).coerceIn(60, 220),
                 networkMode = obj.optInt("networkMode", NetworkStackMode.AUTO),
                 stereoAudio = obj.optBoolean("stereoAudio", true),
                 preferredLanguage = obj.optString("preferredLanguage", "zh-CN"),

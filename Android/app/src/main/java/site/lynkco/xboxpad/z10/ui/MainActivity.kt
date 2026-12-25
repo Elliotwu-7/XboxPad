@@ -105,6 +105,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var diagComboNexusSwitch: SwitchCompat
 
     // Settings & Network Probe widgets
+    private lateinit var settingsBitrateLabel: TextView
+    private lateinit var settingsBitrateSeek: SeekBar
+    private lateinit var settingsDelayLabel: TextView
+    private lateinit var settingsDelaySeek: SeekBar
     private lateinit var stunProbeResultsContainer: LinearLayout
     private lateinit var stunProbeStatusText: TextView
     private lateinit var settingsGuardStatusText: TextView
@@ -181,10 +185,27 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        syncPersistedSettingsToUi()
         gamepadController.register()
         refreshXkeyStatus()
         drivingGuard.start()
         enterImmersiveMode(this)
+    }
+
+    private fun syncPersistedSettingsToUi() {
+        val latest = store.loadSettings()
+        if (latest != settings) {
+            settings = latest
+            gamepadController.updateSettings(settings)
+            if (::settingsBitrateSeek.isInitialized) {
+                settingsBitrateLabel.text = "码率上限: ${settings.maxBitrateMbps} Mbps"
+                settingsBitrateSeek.progress = (settings.maxBitrateMbps - 4).coerceIn(0, 56)
+            }
+            if (::settingsDelaySeek.isInitialized) {
+                settingsDelayLabel.text = "抖动延迟上限: ${settings.maxVideoDelayMs} ms"
+                settingsDelaySeek.progress = (settings.maxVideoDelayMs - 60).coerceIn(0, 160)
+            }
+        }
     }
 
     override fun onStop() {
@@ -1298,8 +1319,8 @@ class MainActivity : AppCompatActivity() {
         val resRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val resOptions = listOf(
             StreamResolution.P720 to "720p",
-            StreamResolution.P1080 to "1080p",
-            StreamResolution.P1080_HQ to "1080p HQ (1081)"
+            StreamResolution.P1080 to "1080p (推荐·稳帧)",
+            StreamResolution.P1080_HQ to "1080p HQ (2K·局域网)"
         )
         val resBtns = mutableListOf<Pair<Int, Button>>()
         resOptions.forEach { (code, label) ->
@@ -1344,49 +1365,49 @@ class MainActivity : AppCompatActivity() {
         ).apply { topMargin = dp(10) })
 
         // Bitrate ceiling slider 4..60 Mbps
-        val bitrateLabel = makeTabularText(this, "码率上限: ${settings.maxBitrateMbps} Mbps", 14f, UiColors.TEXT_PRIMARY)
-        videoCard.addView(bitrateLabel, LinearLayout.LayoutParams(
+        settingsBitrateLabel = makeTabularText(this, "码率上限: ${settings.maxBitrateMbps} Mbps", 14f, UiColors.TEXT_PRIMARY)
+        videoCard.addView(settingsBitrateLabel, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(20) })
-        val bitrateSeek = SeekBar(this).apply {
+        settingsBitrateSeek = SeekBar(this).apply {
             max = 56 // 4..60
             progress = (settings.maxBitrateMbps - 4).coerceIn(0, 56)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     val mbps = p + 4
-                    bitrateLabel.text = "码率上限: $mbps Mbps"
+                    settingsBitrateLabel.text = "码率上限: $mbps Mbps"
                     if (fromUser) updateSettings(settings.copy(maxBitrateMbps = mbps))
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) = Unit
                 override fun onStopTrackingTouch(sb: SeekBar?) = Unit
             })
         }
-        videoCard.addView(bitrateSeek, LinearLayout.LayoutParams(
+        videoCard.addView(settingsBitrateSeek, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(6) })
 
         // Latency cap slider 60..220 ms
-        val delayLabel = makeTabularText(this, "抖动延迟上限: ${settings.maxVideoDelayMs} ms", 14f, UiColors.TEXT_PRIMARY)
-        videoCard.addView(delayLabel, LinearLayout.LayoutParams(
+        settingsDelayLabel = makeTabularText(this, "抖动延迟上限: ${settings.maxVideoDelayMs} ms", 14f, UiColors.TEXT_PRIMARY)
+        videoCard.addView(settingsDelayLabel, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(16) })
-        val delaySeek = SeekBar(this).apply {
+        settingsDelaySeek = SeekBar(this).apply {
             max = 160 // 60..220
             progress = (settings.maxVideoDelayMs - 60).coerceIn(0, 160)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     val ms = p + 60
-                    delayLabel.text = "抖动延迟上限: $ms ms"
+                    settingsDelayLabel.text = "抖动延迟上限: $ms ms"
                     if (fromUser) updateSettings(settings.copy(maxVideoDelayMs = ms))
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) = Unit
                 override fun onStopTrackingTouch(sb: SeekBar?) = Unit
             })
         }
-        videoCard.addView(delaySeek, LinearLayout.LayoutParams(
+        videoCard.addView(settingsDelaySeek, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(6) })

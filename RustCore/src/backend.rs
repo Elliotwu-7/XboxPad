@@ -46,6 +46,8 @@ enum AuxInputCommand {
     GamepadConnected { index: u8, connected: bool },
     Mouse(MouseFrame),
     Keyboard(KeyboardFrame),
+    SetLiveBitrateKbps(u32),
+    SetLiveVideoDelayMs(u32),
 }
 
 #[derive(Debug)]
@@ -150,6 +152,18 @@ impl NanoSessionHandle {
         self.keyframe_tx
             .send(())
             .map_err(|_| NanoError::RuntimeMessage("nano keyframe channel closed".to_owned()))
+    }
+
+    pub fn set_live_bitrate_kbps(&self, kbps: u32) -> Result<(), NanoError> {
+        self.aux_tx
+            .send(AuxInputCommand::SetLiveBitrateKbps(kbps))
+            .map_err(|_| NanoError::RuntimeMessage("nano aux channel closed".to_owned()))
+    }
+
+    pub fn set_live_video_delay_ms(&self, delay_ms: u32) -> Result<(), NanoError> {
+        self.aux_tx
+            .send(AuxInputCommand::SetLiveVideoDelayMs(delay_ms))
+            .map_err(|_| NanoError::RuntimeMessage("nano aux channel closed".to_owned()))
     }
 
     pub fn send_mic_opus(&self, data: Vec<u8>, duration_ms: u32) -> Result<(), NanoError> {
@@ -294,6 +308,12 @@ async fn run_session(
                     if let Err(error) = aux_peer.send_keyboard_frame(frame).await {
                         crate::nano_warn!("keyboard frame send failed: {error}");
                     }
+                }
+                AuxInputCommand::SetLiveBitrateKbps(kbps) => {
+                    aux_peer.set_live_bitrate_kbps(kbps).await;
+                }
+                AuxInputCommand::SetLiveVideoDelayMs(delay_ms) => {
+                    aux_peer.set_live_video_delay_ms(delay_ms);
                 }
             }
         }

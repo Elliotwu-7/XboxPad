@@ -95,6 +95,7 @@ private:
     bool awaitingKeyframe_ = true;
     bool firstFrameNotified_ = false;
     int64_t lastKeyframeRequestNs_ = 0;
+    uint64_t overflowCount_ = 0;
 
     std::vector<uint8_t> cachedSpsPps_;
     std::deque<PendingFrame> pendingFrames_;

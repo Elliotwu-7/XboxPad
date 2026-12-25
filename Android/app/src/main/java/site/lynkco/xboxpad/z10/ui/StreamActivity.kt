@@ -57,6 +57,7 @@ class StreamActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
     private lateinit var statRttView: TextView
     private lateinit var statBitrateView: TextView
     private lateinit var statDecodeMsView: TextView
+    private lateinit var bitrateButton: Button
     private lateinit var muteButton: Button
     private lateinit var virtualPadButton: Button
 
@@ -70,6 +71,7 @@ class StreamActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
     private var selfTestStarted: Boolean = false
     private var streamStarted: Boolean = false
     private var streamTarget: StreamTarget? = null
+    private var currentLiveBitrateMbps: Int = 12
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -77,7 +79,9 @@ class StreamActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
         store = AppStore(this)
         authService = XboxAuthService(store)
         gamepadController = GamepadController(this)
-        sessionManager = StreamSessionManager(authService, gamepadController)
+        sessionManager = StreamSessionManager(authService, gamepadController, store)
+        val initialSettings = store.loadSettings()
+        currentLiveBitrateMbps = initialSettings.maxBitrateMbps
 
         isSelfTestMode = intent.getBooleanExtra(EXTRA_SELFTEST_H264, false)
         if (!isSelfTestMode) {
@@ -94,9 +98,9 @@ class StreamActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
         setContentView(rootContainer)
         applyZ10WindowBaseline(this, rootContainer)
 
-        val settings = store.loadSettings()
-        gamepadController.updateSettings(settings)
-        virtualPadOverlay.visibility = if (!isSelfTestMode && settings.showVirtualGamepad) View.VISIBLE else View.GONE
+        gamepadController.updateSettings(initialSettings)
+        virtualPadOverlay.visibility =
+            if (!isSelfTestMode && initialSettings.showVirtualGamepad) View.VISIBLE else View.GONE
 
         sessionManager.setListener(object : StreamUiListener {
             override fun onPhaseChanged(phase: StreamPhase, message: String) {
@@ -255,11 +259,11 @@ class StreamActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
             setPadding(dp(18), dp(8), dp(12), dp(8))
         }
 
-        statDecoderView = makeFixedHudField("HW --", dp(248), UiColors.EMERALD_BRIGHT)
-        statFpsView = makeFixedHudField("-- FPS", dp(88), UiColors.TEXT_PRIMARY)
-        statRttView = makeFixedHudField("RTT --ms", dp(104), UiColors.TEXT_PRIMARY)
-        statBitrateView = makeFixedHudField("-- Mbps", dp(104), UiColors.TEXT_SECONDARY)
-        statDecodeMsView = makeFixedHudField("DEC --ms", dp(108), UiColors.TEXT_SECONDARY)
+        statDecoderView = makeFixedHudField("HW --", dp(236), UiColors.EMERALD_BRIGHT)
+        statFpsView = makeFixedHudField("-- FPS", dp(84), UiColors.TEXT_PRIMARY)
+        statRttView = makeFixedHudField("RTT --ms", dp(98), UiColors.TEXT_PRIMARY)
+        statBitrateView = makeFixedHudField("-- Mbps", dp(100), UiColors.TEXT_SECONDARY)
+        statDecodeMsView = makeFixedHudField("DEC --ms", dp(102), UiColors.TEXT_SECONDARY)
 
         hudBar.addView(statDecoderView)
         hudBar.addView(statFpsView)
@@ -267,6 +271,24 @@ class StreamActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
         hudBar.addView(statBitrateView)
         hudBar.addView(statDecodeMsView)
 
+        bitrateButton = makeHudActionButton(
+            label = StreamSessionManager.liveBitrateButtonLabel(currentLiveBitrateMbps),
+            isAccent = true
+        ) {
+            val nextMbps = StreamSessionManager.nextLiveBitrateMbps(currentLiveBitrateMbps)
+            currentLiveBitrateMbps = nextMbps
+            bitrateButton.text = StreamSessionManager.liveBitrateButtonLabel(nextMbps)
+            sessionManager.setLiveBitrateMbps(nextMbps)
+            Toast.makeText(
+                this,
+                StreamSessionManager.liveBitrateToastText(nextMbps),
+                Toast.LENGTH_SHORT
+            ).show()
+        }.apply {
+            maxLines = 1
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        }
         virtualPadButton = makeHudActionButton("虚拟手柄") {
             val next = virtualPadOverlay.visibility != View.VISIBLE
             virtualPadOverlay.visibility = if (next) View.VISIBLE else View.GONE
@@ -282,16 +304,21 @@ class StreamActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
         muteButton = makeHudActionButton("声音开") {
             val muted = sessionManager.toggleUserMute()
             muteButton.text = if (muted) "已静音" else "声音开"
+        }.apply {
+            maxLines = 1
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(4), dp(8), dp(4))
         }
         val exitBtn = makeHudActionButton("断开", isDanger = true) {
             finish()
         }
 
         if (!isSelfTestMode) {
+            hudBar.addView(bitrateButton, hudFixedBtnLp(dp(106)))
             hudBar.addView(virtualPadButton, hudBtnLp())
             hudBar.addView(nexusBtn, hudBtnLp())
             hudBar.addView(keyframeBtn, hudBtnLp())
-            hudBar.addView(muteButton, hudBtnLp())
+            hudBar.addView(muteButton, hudFixedBtnLp(dp(80)))
         }
         hudBar.addView(exitBtn, hudBtnLp())
 
@@ -327,11 +354,22 @@ class StreamActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
             }
         }
 
-    private fun makeHudActionButton(label: String, isDanger: Boolean = false, onClick: () -> Unit): Button =
+    private fun makeHudActionButton(
+        label: String,
+        isDanger: Boolean = false,
+        isAccent: Boolean = false,
+        onClick: () -> Unit
+    ): Button =
         Button(this).apply {
             text = label
             isAllCaps = false
-            setTextColor(if (isDanger) Color.parseColor("#FCA5A5") else UiColors.TEXT_PRIMARY)
+            setTextColor(
+                when {
+                    isDanger -> Color.parseColor("#FCA5A5")
+                    isAccent -> UiColors.EMERALD_BRIGHT
+                    else -> UiColors.TEXT_PRIMARY
+                }
+            )
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             minHeight = dp(36)
             minimumHeight = dp(36)
@@ -340,9 +378,21 @@ class StreamActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
             setPadding(dp(12), dp(4), dp(12), dp(4))
             background = makeInteractiveDrawable(
                 this@StreamActivity,
-                normalFill = if (isDanger) UiColors.RED_SOFT else UiColors.BG_ELEVATED,
-                pressedFill = if (isDanger) Color.parseColor("#471B21") else Color.parseColor("#233644"),
-                normalBorder = if (isDanger) Color.parseColor("#7F1D1D") else UiColors.BORDER_SUBTLE,
+                normalFill = when {
+                    isDanger -> UiColors.RED_SOFT
+                    isAccent -> UiColors.EMERALD_SOFT
+                    else -> UiColors.BG_ELEVATED
+                },
+                pressedFill = when {
+                    isDanger -> Color.parseColor("#471B21")
+                    isAccent -> Color.parseColor("#143B2E")
+                    else -> Color.parseColor("#233644")
+                },
+                normalBorder = when {
+                    isDanger -> Color.parseColor("#7F1D1D")
+                    isAccent -> Color.parseColor("#1D4D3F")
+                    else -> UiColors.BORDER_SUBTLE
+                },
                 radiusDp = 999
             )
             stateListAnimator = null
@@ -352,6 +402,12 @@ class StreamActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
     private fun hudBtnLp(): LinearLayout.LayoutParams =
         LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(8) }
+
+    private fun hudFixedBtnLp(widthPx: Int): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(
+            widthPx,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { marginStart = dp(8) }
 
@@ -467,7 +523,16 @@ class StreamActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
             else -> "HW --"
         }
         statDecoderView.text = "$decShort · ${stats.routeBadgeText()}"
-        statFpsView.text = if (stats.fps >= 0) String.format("%2.0f FPS", stats.fps) else "-- FPS"
+        val displayFps = if (stats.renderedFps >= 0.0) stats.renderedFps else stats.fps
+        statFpsView.text = if (displayFps >= 0.0) String.format("%2.0f FPS", displayFps) else "-- FPS"
+        statFpsView.setTextColor(
+            when {
+                displayFps < 0.0 -> UiColors.TEXT_PRIMARY
+                displayFps < 30.0 -> UiColors.RED
+                displayFps < 50.0 -> UiColors.AMBER
+                else -> UiColors.TEXT_PRIMARY
+            }
+        )
         statRttView.text = if (stats.rttMs >= 0) String.format("RTT %3.0fms", stats.rttMs) else "RTT --ms"
         statBitrateView.text = if (stats.bitrateMbps >= 0) String.format("%4.1f Mbps", stats.bitrateMbps) else "-- Mbps"
         statDecodeMsView.text = if (stats.decodeMs >= 0) String.format("DEC %4.1fms", stats.decodeMs) else "DEC --ms"

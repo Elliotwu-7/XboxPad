@@ -63,8 +63,11 @@ use crate::video_sink::VideoFrameSink;
 const CONTROL_ACCESS_KEY: &str = "4BDB3609-C1F1-4195-9B37-FEFF45DA8B8E";
 const PROCESSED_FRAME_FEEDBACK_DECODE_MS: u32 = 10;
 const VIDEO_PLI_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(380);
+const VIDEO_PLI_REQUEST_MIN_INTERVAL_RELAY_MS: u64 = 550;
 const DEFAULT_VIDEO_RTP_SAMPLE_MAX_DELAY_MS: u64 = 80;
 const REMB_TARGET_BITRATE_BPS: f32 = 40_000_000.0;
+const REMB_RELAY_AUTO_CEILING_BPS: f64 = 12_000_000.0;
+const REMB_RELAY_BACKOFF_COOLDOWN_MS: u64 = 6_000;
 
 #[derive(Debug)]
 struct PeerSharedState {
@@ -91,6 +94,7 @@ struct PeerSharedState {
     route_kind: Arc<AtomicU8>,
     is_true_lan: AtomicBool,
     remb_current_bps: AtomicU64,
+    remb_backoff_until_ms: AtomicU64,
     remb_sender_ssrc: u32,
     tuned_local_sig: AtomicU64,
     last_selected_pair: Mutex<String>,
@@ -100,8 +104,8 @@ struct PeerSharedState {
     has_custom_ice: bool,
     max_touchpoints: u8,
     coop: bool,
-    max_video_delay_ms: u64,
-    max_video_bitrate_kbps: u32,
+    max_video_delay_ms: AtomicU64,
+    max_video_bitrate_kbps: AtomicU32,
 }
 
 impl PeerSharedState {
@@ -137,6 +141,7 @@ impl PeerSharedState {
             route_kind: Arc::new(AtomicU8::new(0)),
             is_true_lan: AtomicBool::new(false),
             remb_current_bps: AtomicU64::new(0),
+            remb_backoff_until_ms: AtomicU64::new(0),
             remb_sender_ssrc,
             tuned_local_sig: AtomicU64::new(0),
             last_selected_pair: Mutex::new(String::new()),
@@ -146,12 +151,12 @@ impl PeerSharedState {
             has_custom_ice,
             max_touchpoints,
             coop,
-            max_video_delay_ms: if max_video_delay_ms == 0 {
+            max_video_delay_ms: AtomicU64::new(if max_video_delay_ms == 0 {
                 DEFAULT_VIDEO_RTP_SAMPLE_MAX_DELAY_MS
             } else {
                 max_video_delay_ms
-            },
-            max_video_bitrate_kbps,
+            }),
+            max_video_bitrate_kbps: AtomicU32::new(max_video_bitrate_kbps),
         }
     }
 
@@ -698,8 +703,9 @@ impl RealNanoPeerConnection {
                 }
             }
         }
-        let (min_kbps, start_kbps, max_kbps) = if self.shared.max_video_bitrate_kbps > 0 {
-            let max_k = self.shared.max_video_bitrate_kbps.clamp(2_000, 80_000);
+        let initial_max_bitrate_kbps = self.shared.max_video_bitrate_kbps.load(Ordering::Relaxed);
+        let (min_kbps, start_kbps, max_kbps) = if initial_max_bitrate_kbps > 0 {
+            let max_k = initial_max_bitrate_kbps.clamp(2_000, 80_000);
             // Keep start/min bitrate gentle enough not to blow out WAN/TURN queues on frame 1,
             // while still ramping promptly to `max_k` via clean zero-drift TWCC feedback.
             let start_k = ((max_k as u64 * 6) / 10).clamp(2_000, 18_000).min(max_k as u64) as u32;
@@ -1088,10 +1094,10 @@ impl RealNanoPeerConnection {
             }
 
             let local_str = local_cand
-                .map(|c| format!("{}({:?}):{}", c.ip, c.candidate_type, c.port))
+                .map(|c| format!("{}({:?}):{}", redact_ip_for_log(&c.ip), c.candidate_type, c.port))
                 .unwrap_or_else(|| "?".to_owned());
             let remote_str = remote_cand
-                .map(|c| format!("{}({:?}):{}", c.ip, c.candidate_type, c.port))
+                .map(|c| format!("{}({:?}):{}", redact_ip_for_log(&c.ip), c.candidate_type, c.port))
                 .unwrap_or_else(|| "?".to_owned());
             let pair_key = format!("{local_str}->{remote_str}");
             let pair_changed = self
@@ -1183,49 +1189,33 @@ impl RealNanoPeerConnection {
         baseline.video_packets_lost = stats.packets_lost;
 
         // Smooth loss-aware AIMD REMB ceiling across LAN, WAN P2P, and TURN relay so Xbox GCC
-        // climbs smoothly to full link capacity when clean and backs off gracefully on real loss.
+        // climbs smoothly to full link capacity when clean and backs off gracefully on real loss
+        // without triggering 2K<->720p sawtooth oscillation over cellular/TURN relays.
         let video_ssrc = self.shared.video_ssrc.load(Ordering::Relaxed);
         if video_ssrc != 0 {
             let live_rtt_ms = stats.round_trip_time_ms.unwrap_or(0.0);
             let live_loss_pct = stats.packet_loss_pct.unwrap_or(0.0);
-            let custom_cap_bps: Option<f64> = if self.shared.max_video_bitrate_kbps > 0 {
-                Some(f64::from(self.shared.max_video_bitrate_kbps.clamp(2_000, 80_000)) * 1000.0)
-            } else {
-                None
-            };
-            let target_ceiling_bps = match custom_cap_bps {
-                Some(cap) => cap,
-                None => match stats.route_kind {
-                    1 => f64::from(REMB_TARGET_BITRATE_BPS),
-                    2 if live_rtt_ms > 0.0 && live_rtt_ms < 45.0 => 35_000_000.0,
-                    2 if live_rtt_ms < 95.0 => 26_000_000.0,
-                    2 => 18_000_000.0,
-                    3 => 20_000_000.0,
-                    _ => 24_000_000.0,
-                },
-            };
+            let custom_bitrate_kbps = self.shared.max_video_bitrate_kbps.load(Ordering::Relaxed);
             let prev_bps = self.shared.remb_current_bps.load(Ordering::Relaxed) as f64;
-            let current_bps = if prev_bps <= 0.0 {
-                if stats.route_kind == 1 {
-                    target_ceiling_bps
-                } else {
-                    target_ceiling_bps.min(18_000_000.0)
-                }
-            } else {
-                prev_bps
-            };
-            let next_bps = if live_loss_pct < 0.5 {
-                let stepped = (current_bps * 1.15).max(current_bps + 2_000_000.0);
-                stepped.min(target_ceiling_bps)
-            } else if live_loss_pct >= 2.0 {
-                let floor = target_ceiling_bps.min(4_000_000.0);
-                (current_bps * 0.85).max(floor)
-            } else {
-                current_bps.min(target_ceiling_bps)
-            };
+            let now_ms = monotonic_now_ms();
+            let prev_backoff_until_ms = self.shared.remb_backoff_until_ms.load(Ordering::Relaxed);
+            let (next_bps, next_backoff_until_ms) = compute_next_remb_step(
+                stats.route_kind,
+                live_rtt_ms,
+                live_loss_pct,
+                custom_bitrate_kbps,
+                prev_bps,
+                now_ms,
+                prev_backoff_until_ms,
+            );
             self.shared
                 .remb_current_bps
                 .store(next_bps.round() as u64, Ordering::Relaxed);
+            if next_backoff_until_ms != prev_backoff_until_ms {
+                self.shared
+                    .remb_backoff_until_ms
+                    .store(next_backoff_until_ms, Ordering::Relaxed);
+            }
             let remb = ReceiverEstimatedMaximumBitrate {
                 sender_ssrc: self.shared.remb_sender_ssrc,
                 bitrate: next_bps as f32,
@@ -1237,20 +1227,88 @@ impl RealNanoPeerConnection {
         stats
     }
 
-    pub async fn request_keyframe(&self) {
-        if let Some(channel) = self.control_channel.as_ref() {
-            let message = ControlMessage::video_keyframe_requested(true).to_json();
-            let _ = channel.send_text(message).await;
+    pub async fn set_live_bitrate_kbps(&self, kbps: u32) {
+        let normalized = if kbps == 0 {
+            0
+        } else {
+            kbps.clamp(2_000, 80_000)
+        };
+        self.shared
+            .max_video_bitrate_kbps
+            .store(normalized, Ordering::Relaxed);
+        self.shared
+            .remb_backoff_until_ms
+            .store(0, Ordering::Relaxed);
+
+        let route_kind = self.shared.route_kind.load(Ordering::Relaxed);
+        let live_rtt_ms = latest_live_rtt_us(&self.shared) as f64 / 1000.0;
+        let target_bps = remb_target_ceiling_bps(route_kind, live_rtt_ms, normalized);
+        self.shared
+            .remb_current_bps
+            .store(target_bps.round() as u64, Ordering::Relaxed);
+
+        let video_ssrc = self.shared.video_ssrc.load(Ordering::Relaxed);
+        let mut sent_immediate = false;
+        if video_ssrc != 0 {
+            let remb = ReceiverEstimatedMaximumBitrate {
+                sender_ssrc: self.shared.remb_sender_ssrc,
+                bitrate: target_bps as f32,
+                ssrcs: vec![video_ssrc],
+            };
+            sent_immediate = self.pc.write_rtcp(&[Box::new(remb)]).await.is_ok();
         }
+        crate::nano_log!(
+            "live bitrate cap updated kbps={} targetBps={} routeKind={} ssrc={} sentImmediate={}",
+            normalized,
+            target_bps.round() as u64,
+            route_kind,
+            video_ssrc,
+            sent_immediate
+        );
+    }
+
+    pub fn set_live_video_delay_ms(&self, delay_ms: u32) {
+        let normalized = if delay_ms == 0 {
+            DEFAULT_VIDEO_RTP_SAMPLE_MAX_DELAY_MS
+        } else {
+            u64::from(delay_ms.clamp(30, 300))
+        };
+        self.shared
+            .max_video_delay_ms
+            .store(normalized, Ordering::Relaxed);
+        crate::nano_log!("live video delay updated ms={normalized}");
+    }
+
+    pub async fn request_keyframe(&self) {
         let ssrc = self.shared.video_ssrc.load(Ordering::Relaxed);
+        // Send single RTCP PLI only when video_ssrc is known (matching request_video_pli_throttled),
+        // preventing Xbox from emitting back-to-back twin 100KB+ IDR bombs over WAN/TURN relays.
         if ssrc != 0 {
             let pli = PictureLossIndication {
                 sender_ssrc: 0,
                 media_ssrc: ssrc,
             };
-            let _ = self.pc.write_rtcp(&[Box::new(pli)]).await;
+            match self.pc.write_rtcp(&[Box::new(pli)]).await {
+                Ok(bytes) => {
+                    crate::nano_log!(
+                        "video pli requested reason=decoder-recovery mode=rtcp-pli-only ssrc={ssrc} bytes={bytes}"
+                    );
+                }
+                Err(error) => {
+                    crate::nano_warn!(
+                        "video rtcp pli request failed reason=decoder-recovery ssrc={ssrc}: {error}"
+                    );
+                }
+            }
+            return;
         }
-        crate::nano_log!("video keyframe+pli requested reason=decoder-recovery ssrc={ssrc}");
+        if let Some(channel) = self.control_channel.as_ref() {
+            let message = ControlMessage::video_keyframe_requested(true).to_json();
+            let _ = channel.send_text(message).await;
+            crate::nano_log!(
+                "video keyframe requested reason=decoder-recovery mode=control-channel-fallback ssrc=0"
+            );
+        }
     }
 
     pub async fn close(&self) -> Result<(), NanoError> {
@@ -1551,9 +1609,10 @@ async fn run_active_rtt_probe_loop(shared: Arc<PeerSharedState>) {
                 if !logged_source {
                     logged_source = true;
                     crate::nano_log!(
-                        "rtt active probe locked source={} target={} rttMs={:.2}",
+                        "rtt active probe locked source={} target={}:{} rttMs={:.2}",
                         source,
-                        target,
+                        redact_ip_for_log(&target.ip().to_string()),
+                        target.port(),
                         rtt_us as f64 / 1000.0
                     );
                 }
@@ -2440,15 +2499,8 @@ fn normalize_remote_candidate_line(raw: &str) -> String {
     trimmed.strip_prefix("a=").unwrap_or(trimmed).to_owned()
 }
 
-fn candidate_ip_family(candidate_line: &str) -> &'static str {
-    let normalized = candidate_line
-        .trim()
-        .strip_prefix("a=")
-        .unwrap_or(candidate_line.trim());
-    let Some(ip_str) = normalized.split_whitespace().nth(4) else {
-        return "unknown";
-    };
-    let clean_ip = ip_str.split('%').next().unwrap_or(ip_str);
+fn redact_ip_for_log(raw_ip: &str) -> &'static str {
+    let clean_ip = raw_ip.split('%').next().unwrap_or(raw_ip).trim();
     match clean_ip.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(v4)) => {
             if v4.is_private() || v4.is_link_local() || v4.is_loopback() {
@@ -2461,7 +2513,7 @@ fn candidate_ip_family(candidate_line: &str) -> &'static str {
             let seg = v6.segments();
             if seg[0] == 0x2001 && seg[1] == 0x0000 {
                 "v6-teredo"
-            } else if (seg[0] & 0xffc0) == 0xfe80 || (seg[0] & 0xfe00) == 0xfc00 {
+            } else if (seg[0] & 0xffc0) == 0xfe80 || (seg[0] & 0xfe00) == 0xfc00 || v6.is_loopback() {
                 "v6-local"
             } else {
                 "v6-pub"
@@ -2469,6 +2521,17 @@ fn candidate_ip_family(candidate_line: &str) -> &'static str {
         }
         Err(_) => "host",
     }
+}
+
+fn candidate_ip_family(candidate_line: &str) -> &'static str {
+    let normalized = candidate_line
+        .trim()
+        .strip_prefix("a=")
+        .unwrap_or(candidate_line.trim());
+    let Some(ip_str) = normalized.split_whitespace().nth(4) else {
+        return "unknown";
+    };
+    redact_ip_for_log(ip_str)
 }
 
 fn candidate_to_protocol_candidate(init: &RTCIceCandidateInit) -> Option<IceCandidate> {
@@ -2579,6 +2642,76 @@ fn epoch_ms_low_u32() -> u32 {
 fn performance_now_ms() -> f64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
+}
+
+fn monotonic_now_ms() -> u64 {
+    performance_now_ms().max(0.0).round() as u64
+}
+
+fn remb_target_ceiling_bps(
+    route_kind: u8,
+    live_rtt_ms: f64,
+    custom_bitrate_kbps: u32,
+) -> f64 {
+    if custom_bitrate_kbps > 0 {
+        return f64::from(custom_bitrate_kbps.clamp(2_000, 80_000)) * 1000.0;
+    }
+    match route_kind {
+        1 => f64::from(REMB_TARGET_BITRATE_BPS),
+        2 if live_rtt_ms > 0.0 && live_rtt_ms < 45.0 => 35_000_000.0,
+        2 if live_rtt_ms < 95.0 => 26_000_000.0,
+        2 => 18_000_000.0,
+        3 => REMB_RELAY_AUTO_CEILING_BPS,
+        _ => 24_000_000.0,
+    }
+}
+
+fn compute_next_remb_step(
+    route_kind: u8,
+    live_rtt_ms: f64,
+    live_loss_pct: f64,
+    custom_bitrate_kbps: u32,
+    prev_bps: f64,
+    now_ms: u64,
+    backoff_until_ms: u64,
+) -> (f64, u64) {
+    let target_ceiling_bps = remb_target_ceiling_bps(route_kind, live_rtt_ms, custom_bitrate_kbps);
+    let current_bps = if prev_bps <= 0.0 {
+        match route_kind {
+            1 => target_ceiling_bps,
+            3 => target_ceiling_bps.min(REMB_RELAY_AUTO_CEILING_BPS),
+            _ => target_ceiling_bps.min(18_000_000.0),
+        }
+    } else {
+        prev_bps
+    };
+
+    if route_kind == 3 {
+        if live_loss_pct >= 1.0 {
+            let floor = target_ceiling_bps.min(4_000_000.0);
+            let next = (current_bps * 0.88).max(floor).min(target_ceiling_bps);
+            return (next, now_ms.saturating_add(REMB_RELAY_BACKOFF_COOLDOWN_MS));
+        }
+        if live_loss_pct < 0.5 {
+            if now_ms < backoff_until_ms {
+                return (current_bps.min(target_ceiling_bps), backoff_until_ms);
+            }
+            let gentle_step = (current_bps * 1.06).min(current_bps + 600_000.0);
+            return (gentle_step.min(target_ceiling_bps), backoff_until_ms);
+        }
+        return (current_bps.min(target_ceiling_bps), backoff_until_ms);
+    }
+
+    let next_bps = if live_loss_pct < 0.5 {
+        let stepped = (current_bps * 1.15).max(current_bps + 2_000_000.0);
+        stepped.min(target_ceiling_bps)
+    } else if live_loss_pct >= 2.0 {
+        let floor = target_ceiling_bps.min(4_000_000.0);
+        (current_bps * 0.85).max(floor).min(target_ceiling_bps)
+    } else {
+        current_bps.min(target_ceiling_bps)
+    };
+    (next_bps, backoff_until_ms)
 }
 
 fn clamp_f64_to_u32(value: f64) -> u32 {
@@ -2733,17 +2866,23 @@ async fn run_low_latency_video_track(
     // Complete frames still emit at 0ms on RTP marker; reorder_wait ONLY applies when a packet
     // is actually missing, dynamically adapting to live RTT + RFC 3550 jitter so NACK recovery
     // succeeds on both 4ms LAN and 70-160ms cellular/WAN without triggering PLI keyframe storms.
-    let base_reorder_wait_ms = shared.max_video_delay_ms.clamp(45, 130);
-    let mut current_reorder_wait_ms = base_reorder_wait_ms;
+    let mut last_delay_cfg_ms = shared.max_video_delay_ms.load(Ordering::Relaxed);
+    let initial_route_kind = shared.route_kind.load(Ordering::Relaxed);
+    let mut current_reorder_wait_ms = compute_adaptive_reorder_wait_ms(
+        last_delay_cfg_ms,
+        latest_live_rtt_us(&shared),
+        0,
+        initial_route_kind,
+    );
     crate::nano_log!(
-        "video track reader start mode=zero-wait-marker+rtt-jitter-adaptive-nack maxVideoDelayMs={} baseReorderWaitMs={}",
-        shared.max_video_delay_ms,
-        base_reorder_wait_ms
+        "video track reader start mode=zero-wait-marker+rtt-jitter-adaptive-nack maxVideoDelayMs={} initialReorderWaitMs={}",
+        last_delay_cfg_ms,
+        current_reorder_wait_ms
     );
     let clock_rate = track.codec().capability.clock_rate.max(1);
     let media_ssrc = track.ssrc();
     shared.video_ssrc.store(media_ssrc, Ordering::Relaxed);
-    let mut assembler = LowLatencyH264Assembler::new(Duration::from_millis(base_reorder_wait_ms));
+    let mut assembler = LowLatencyH264Assembler::new(Duration::from_millis(current_reorder_wait_ms));
     let mut first_timestamp: Option<u32> = None;
     let mut frames = 0u64;
     let mut packets = 0u64;
@@ -2783,17 +2922,29 @@ async fn run_low_latency_video_track(
                     }
                     prev_transit_us = Some(transit);
 
-                    if packets % 24 == 0 {
+                    let live_delay_cfg_ms = shared.max_video_delay_ms.load(Ordering::Relaxed);
+                    let delay_changed = live_delay_cfg_ms != last_delay_cfg_ms;
+                    if delay_changed || packets % 24 == 0 {
+                        last_delay_cfg_ms = live_delay_cfg_ms;
                         let live_rtt_us = latest_live_rtt_us(&shared);
+                        let route_kind = shared.route_kind.load(Ordering::Relaxed);
                         let target_wait_ms = compute_adaptive_reorder_wait_ms(
-                            base_reorder_wait_ms,
+                            live_delay_cfg_ms,
                             live_rtt_us,
                             jitter_est_us.round() as u64,
-                            shared.route_kind.load(Ordering::Relaxed),
+                            route_kind,
                         );
                         if target_wait_ms != current_reorder_wait_ms {
                             current_reorder_wait_ms = target_wait_ms;
                             assembler.set_max_reorder_wait(Duration::from_millis(target_wait_ms));
+                            if delay_changed {
+                                crate::nano_log!(
+                                    "video assembler reorderWaitMs synced liveDelayMs={} effectiveMs={} routeKind={}",
+                                    live_delay_cfg_ms,
+                                    target_wait_ms,
+                                    route_kind
+                                );
+                            }
                         }
                     }
 
@@ -2828,17 +2979,29 @@ async fn run_low_latency_video_track(
             }
             prev_transit_us = Some(transit);
 
-            if packets % 24 == 0 {
+            let live_delay_cfg_ms = shared.max_video_delay_ms.load(Ordering::Relaxed);
+            let delay_changed = live_delay_cfg_ms != last_delay_cfg_ms;
+            if delay_changed || packets % 24 == 0 {
+                last_delay_cfg_ms = live_delay_cfg_ms;
                 let live_rtt_us = latest_live_rtt_us(&shared);
+                let route_kind = shared.route_kind.load(Ordering::Relaxed);
                 let target_wait_ms = compute_adaptive_reorder_wait_ms(
-                    base_reorder_wait_ms,
+                    live_delay_cfg_ms,
                     live_rtt_us,
                     jitter_est_us.round() as u64,
-                    shared.route_kind.load(Ordering::Relaxed),
+                    route_kind,
                 );
                 if target_wait_ms != current_reorder_wait_ms {
                     current_reorder_wait_ms = target_wait_ms;
                     assembler.set_max_reorder_wait(Duration::from_millis(target_wait_ms));
+                    if delay_changed {
+                        crate::nano_log!(
+                            "video assembler reorderWaitMs synced liveDelayMs={} effectiveMs={} routeKind={}",
+                            live_delay_cfg_ms,
+                            target_wait_ms,
+                            route_kind
+                        );
+                    }
                 }
             }
 
@@ -2885,6 +3048,7 @@ async fn run_low_latency_video_track(
                     control_channel.as_ref(),
                     media_ssrc,
                     latest_live_rtt_us(&shared),
+                    shared.route_kind.load(Ordering::Relaxed),
                     &mut last_pli_request,
                     if keyframe {
                         "dropped-incomplete-keyframe"
@@ -2911,6 +3075,7 @@ async fn run_low_latency_video_track(
                     control_channel.as_ref(),
                     media_ssrc,
                     latest_live_rtt_us(&shared),
+                    shared.route_kind.load(Ordering::Relaxed),
                     &mut last_pli_request,
                     "waiting-clean-keyframe",
                 )
@@ -3070,7 +3235,11 @@ fn compute_adaptive_reorder_wait_ms(
     jitter_us: u64,
     route_kind: u8,
 ) -> u64 {
-    let floor_ms = base_ms.clamp(75, 130);
+    let floor_ms = if route_kind == 3 {
+        base_ms.clamp(75, 180).max(120)
+    } else {
+        base_ms.clamp(75, 130)
+    };
     let rtt_ms = if live_rtt_us > 0 {
         live_rtt_us as f64 / 1000.0
     } else {
@@ -3122,19 +3291,26 @@ fn are_same_lan_subnet(local_ip: &str, remote_ip: &str) -> bool {
     }
 }
 
+fn compute_pli_min_interval_ms(live_rtt_us: u64, route_kind: u8) -> u64 {
+    let rtt_ms = live_rtt_us / 1000;
+    let base_min_ms = if route_kind == 3 {
+        VIDEO_PLI_REQUEST_MIN_INTERVAL_RELAY_MS
+    } else {
+        VIDEO_PLI_REQUEST_MIN_INTERVAL.as_millis() as u64
+    };
+    (rtt_ms * 3).clamp(base_min_ms, 900)
+}
+
 async fn request_video_pli_throttled(
     peer_connection: &Arc<RTCPeerConnection>,
     control_channel: Option<&Arc<RTCDataChannel>>,
     media_ssrc: u32,
     live_rtt_us: u64,
+    route_kind: u8,
     last_request: &mut Option<Instant>,
     reason: &str,
 ) {
-    let rtt_ms = live_rtt_us / 1000;
-    let min_interval = Duration::from_millis((rtt_ms * 3).clamp(
-        VIDEO_PLI_REQUEST_MIN_INTERVAL.as_millis() as u64,
-        900,
-    ));
+    let min_interval = Duration::from_millis(compute_pli_min_interval_ms(live_rtt_us, route_kind));
     let now = Instant::now();
     if last_request
         .map(|last| now.duration_since(last) < min_interval)
@@ -3313,10 +3489,16 @@ mod tests {
         assert_eq!(compute_adaptive_reorder_wait_ms(65, 70_000, 5_000, 2), 142);
         // WAN P2P with unknown RTT falls back to 55ms estimate -> 55*1.45 + 28 = 108ms
         assert_eq!(compute_adaptive_reorder_wait_ms(65, 0, 0, 2), 108);
+        // TURN relay with low measured RTT (13-24ms) still enforces >= 120ms floor
+        assert_eq!(compute_adaptive_reorder_wait_ms(80, 18_000, 2_000, 3), 120);
+        // TURN relay honors higher user base_ms (e.g. 140ms) up to 180ms floor
+        assert_eq!(compute_adaptive_reorder_wait_ms(140, 18_000, 2_000, 3), 140);
+        assert_eq!(compute_adaptive_reorder_wait_ms(220, 18_000, 2_000, 3), 180);
         // TURN relay with unknown RTT falls back to 75ms estimate -> 75*1.45 + 28 = 137ms
         assert_eq!(compute_adaptive_reorder_wait_ms(65, 0, 0, 3), 137);
-        // High-RTT WAN clamps cleanly at 240ms ceiling
+        // High-RTT WAN/relay clamps cleanly at 240ms ceiling
         assert_eq!(compute_adaptive_reorder_wait_ms(65, 160_000, 15_000, 2), 240);
+        assert_eq!(compute_adaptive_reorder_wait_ms(140, 160_000, 15_000, 3), 240);
         assert!(are_same_lan_subnet(
             "2408:8276:b1a:9360:cc44:30c0:9f6f:58d0",
             "2408:8276:b1a:9360:541d:440e:4e30:5620"
@@ -3398,5 +3580,63 @@ mod tests {
             candidate_ip_family("a=candidate:1 1 UDP 100 2001:0:4136:e378:8000:63bf:3fff:fdd2 9002 typ host "),
             "v6-teredo"
         );
+    }
+
+    #[test]
+    fn relay_remb_anti_sawtooth_and_live_bitrate_override() {
+        // LAN auto ceiling stays at 40 Mbps; P2P keeps RTT-tiered ceiling; TURN relay auto caps at 12 Mbps
+        assert_eq!(remb_target_ceiling_bps(1, 5.0, 0), 40_000_000.0);
+        assert_eq!(remb_target_ceiling_bps(2, 30.0, 0), 35_000_000.0);
+        assert_eq!(remb_target_ceiling_bps(2, 70.0, 0), 26_000_000.0);
+        assert_eq!(remb_target_ceiling_bps(3, 19.0, 0), 12_000_000.0);
+        // Explicit live bitrate selection overrides ceiling across routes (e.g. 10M / 16M / 24M)
+        assert_eq!(remb_target_ceiling_bps(3, 19.0, 10_000), 10_000_000.0);
+        assert_eq!(remb_target_ceiling_bps(3, 19.0, 16_000), 16_000_000.0);
+        assert_eq!(remb_target_ceiling_bps(3, 19.0, 24_000), 24_000_000.0);
+
+        // Relay gentle ramp: *1.06 capped at +600 kbps per tick (never +15%/+2Mbps spike)
+        let (ramped_low, _) = compute_next_remb_step(3, 20.0, 0.0, 16_000, 8_000_000.0, 10_000, 0);
+        assert!((ramped_low - 8_480_000.0).abs() < 1.0);
+        let (ramped_high, _) = compute_next_remb_step(3, 20.0, 0.0, 16_000, 12_000_000.0, 11_000, 0);
+        assert!((ramped_high - 12_600_000.0).abs() < 1.0);
+
+        // Relay sensitive loss backoff: >= 1.0% loss drops by 0.88x and opens 6s cooldown window
+        let (backed_off, cooldown_until) =
+            compute_next_remb_step(3, 20.0, 1.2, 12_000, 12_000_000.0, 20_000, 0);
+        assert!((backed_off - 10_560_000.0).abs() < 1.0);
+        assert_eq!(cooldown_until, 26_000);
+
+        // During 6s cooldown, clean ticks hold steady without probing upward
+        let (held, held_until) =
+            compute_next_remb_step(3, 20.0, 0.0, 12_000, backed_off, 23_000, cooldown_until);
+        assert!((held - backed_off).abs() < 1.0);
+        assert_eq!(held_until, 26_000);
+
+        // Once cooldown expires, gentle ramp resumes smoothly
+        let (recovered, _) =
+            compute_next_remb_step(3, 20.0, 0.0, 12_000, backed_off, 26_000, cooldown_until);
+        assert!(recovered > backed_off);
+        assert!(recovered <= backed_off + 600_000.0);
+
+        // LAN keeps fast ramp (+2Mbps / *1.15)
+        let (lan_step, _) = compute_next_remb_step(1, 5.0, 0.0, 0, 20_000_000.0, 30_000, 0);
+        assert!((lan_step - 23_000_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn pli_min_interval_relaxes_on_turn_relay() {
+        assert_eq!(compute_pli_min_interval_ms(19_000, 1), 380);
+        assert_eq!(compute_pli_min_interval_ms(19_000, 2), 380);
+        assert_eq!(compute_pli_min_interval_ms(19_000, 3), 550);
+        assert_eq!(compute_pli_min_interval_ms(250_000, 3), 750);
+        assert_eq!(compute_pli_min_interval_ms(400_000, 3), 900);
+    }
+
+    #[test]
+    fn log_ip_redaction_never_leaks_relay_or_public_ip() {
+        assert_eq!(redact_ip_for_log("203.0.113.42"), "v4-pub");
+        assert_eq!(redact_ip_for_log("192.168.31.10"), "v4-priv");
+        assert_eq!(redact_ip_for_log("fe80::1%eth0"), "v6-local");
+        assert_eq!(redact_ip_for_log("2001:db8::1"), "v6-pub");
     }
 }

@@ -524,7 +524,7 @@ Java_site_lynkco_xboxpad_z10_nativebridge_XboxPadNative_nativeStartStream(
     cfg.stereo_audio_enabled = (stereoAudioEnabled == JNI_TRUE);
     cfg.coop = (coop == JNI_TRUE);
     cfg.network_mode = static_cast<uint8_t>(networkMode);
-    cfg.max_video_delay_ms = static_cast<uint32_t>(maxVideoDelayMs > 0 ? maxVideoDelayMs : 80);
+    cfg.max_video_delay_ms = static_cast<uint32_t>(maxVideoDelayMs > 0 ? maxVideoDelayMs : 140);
     cfg.force_region_ip = forceRegionIp.c_str();
     cfg.max_video_bitrate_kbps = static_cast<uint32_t>(maxVideoBitrateKbps > 0 ? maxVideoBitrateKbps : 0);
 
@@ -619,6 +619,44 @@ Java_site_lynkco_xboxpad_z10_nativebridge_XboxPadNative_nativeRequestKeyframe(
         return -4;
     }
     return xboxpad_request_keyframe(br.handle);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_site_lynkco_xboxpad_z10_nativebridge_XboxPadNative_nativeSetLiveBitrateKbps(
+    JNIEnv* env,
+    jobject thiz,
+    jint kbps
+) {
+    (void)env;
+    (void)thiz;
+    auto& br = Bridge();
+    std::lock_guard<std::mutex> lock(br.handleMutex);
+    if (br.handle == nullptr) {
+        return -4;
+    }
+    return xboxpad_nano_set_live_bitrate_kbps(
+        br.handle,
+        static_cast<uint32_t>(kbps > 0 ? kbps : 0)
+    );
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_site_lynkco_xboxpad_z10_nativebridge_XboxPadNative_nativeSetLiveVideoDelayMs(
+    JNIEnv* env,
+    jobject thiz,
+    jint delayMs
+) {
+    (void)env;
+    (void)thiz;
+    auto& br = Bridge();
+    std::lock_guard<std::mutex> lock(br.handleMutex);
+    if (br.handle == nullptr) {
+        return -4;
+    }
+    return xboxpad_nano_set_live_video_delay_ms(
+        br.handle,
+        static_cast<uint32_t>(delayMs > 0 ? delayMs : 0)
+    );
 }
 
 extern "C" JNIEXPORT jint JNICALL

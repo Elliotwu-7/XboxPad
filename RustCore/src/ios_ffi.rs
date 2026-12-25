@@ -692,6 +692,56 @@ pub extern "C" fn xboxpad_request_keyframe(handle: *mut XboxPadHandle) -> i32 {
 }
 
 #[no_mangle]
+pub extern "C" fn xboxpad_nano_set_live_bitrate_kbps(
+    handle: *mut XboxPadHandle,
+    kbps: u32,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let handle_ref = unsafe { &*handle };
+    if !handle_ref.active.load(Ordering::Acquire) {
+        return -2;
+    }
+    let Ok(guard) = handle_ref.session.lock() else {
+        return -3;
+    };
+    let Some(session) = guard.as_ref() else {
+        return -4;
+    };
+    if session.set_live_bitrate_kbps(kbps).is_ok() {
+        0
+    } else {
+        -5
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn xboxpad_nano_set_live_video_delay_ms(
+    handle: *mut XboxPadHandle,
+    delay_ms: u32,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let handle_ref = unsafe { &*handle };
+    if !handle_ref.active.load(Ordering::Acquire) {
+        return -2;
+    }
+    let Ok(guard) = handle_ref.session.lock() else {
+        return -3;
+    };
+    let Some(session) = guard.as_ref() else {
+        return -4;
+    };
+    if session.set_live_video_delay_ms(delay_ms).is_ok() {
+        0
+    } else {
+        -5
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn xboxpad_send_mic_opus(
     handle: *mut XboxPadHandle,
     data: *const u8,
@@ -1428,6 +1478,10 @@ mod tests {
         };
         let handle = xboxpad_create(cb);
         assert!(!handle.is_null());
+        assert_eq!(xboxpad_nano_set_live_bitrate_kbps(std::ptr::null_mut(), 12_000), -1);
+        assert_eq!(xboxpad_nano_set_live_video_delay_ms(std::ptr::null_mut(), 140), -1);
+        assert_eq!(xboxpad_nano_set_live_bitrate_kbps(handle, 12_000), -2);
+        assert_eq!(xboxpad_nano_set_live_video_delay_ms(handle, 140), -2);
         xboxpad_stop(handle);
         xboxpad_destroy(handle);
     }

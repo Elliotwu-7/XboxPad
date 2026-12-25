@@ -21,6 +21,7 @@ import site.lynkco.xboxpad.z10.model.RelayNodeProbe
 import site.lynkco.xboxpad.z10.model.StreamTarget
 import site.lynkco.xboxpad.z10.nativebridge.NativeStreamCallback
 import site.lynkco.xboxpad.z10.nativebridge.XboxPadNative
+import site.lynkco.xboxpad.z10.storage.AppStore
 
 enum class StreamPhase {
     IDLE,
@@ -38,7 +39,8 @@ interface StreamUiListener {
 
 class StreamSessionManager(
     private val authService: XboxAuthService,
-    private val gamepadController: GamepadController
+    private val gamepadController: GamepadController,
+    private val store: AppStore
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -58,6 +60,9 @@ class StreamSessionManager(
     private var forceIPv4RetryOnce: Boolean = false
     private var connectJob: Job? = null
     private var watchdogRunnable: Runnable? = null
+    private var lastRenderedSampleFrames: Long = -1L
+    private var lastRenderedSampleTimeNs: Long = 0L
+    private var statsLogTick: Long = 0L
 
     fun setListener(l: StreamUiListener?) {
         listener = l
@@ -77,6 +82,7 @@ class StreamSessionManager(
         stoppedByUser = false
         reconnectAttempt = 0
         forceIPv4RetryOnce = false
+        resetRenderedFpsTracker()
 
         gamepadController.updateSettings(appSettings)
         gamepadController.startStreaming()
@@ -88,6 +94,7 @@ class StreamSessionManager(
     fun stop() {
         stoppedByUser = true
         clearTimers()
+        resetRenderedFpsTracker()
         gamepadController.stopStreaming()
         XboxPadNative.stopStream()
         notifyPhase(StreamPhase.IDLE, "")
@@ -99,6 +106,7 @@ class StreamSessionManager(
         reconnectAttempt = 0
         forceIPv4RetryOnce = false
         clearTimers()
+        resetRenderedFpsTracker()
         XboxPadNative.stopStream()
         target = currentTarget
         connectOnce(forceTokenRefresh = true)
@@ -119,6 +127,24 @@ class StreamSessionManager(
 
     fun requestKeyframe() {
         XboxPadNative.requestKeyframe()
+    }
+
+    fun setLiveBitrateMbps(mbps: Int): Int {
+        val clamped = mbps.coerceIn(4, 60)
+        settings = settings.copy(maxBitrateMbps = clamped)
+        store.saveSettings(settings)
+        val rc = XboxPadNative.setLiveBitrateKbps(clamped * 1000)
+        Log.i(TAG, "live bitrate updated mbps=$clamped rc=$rc")
+        return rc
+    }
+
+    fun setLiveVideoDelayMs(delayMs: Int): Int {
+        val clamped = delayMs.coerceIn(60, 220)
+        settings = settings.copy(maxVideoDelayMs = clamped)
+        store.saveSettings(settings)
+        val rc = XboxPadNative.setLiveVideoDelayMs(clamped)
+        Log.i(TAG, "live video delay updated ms=$clamped rc=$rc")
+        return rc
     }
 
     private fun connectOnce(forceTokenRefresh: Boolean) {
@@ -213,10 +239,51 @@ class StreamSessionManager(
                 hwDecoderActive: Boolean,
                 hwDecoderName: String
             ) {
+                val nowNs = System.nanoTime()
+                val renderedFps = computeRenderedFps(
+                    prevFrames = lastRenderedSampleFrames,
+                    prevTimeNs = lastRenderedSampleTimeNs,
+                    currentFrames = renderedFrames,
+                    currentTimeNs = nowNs
+                )
+                lastRenderedSampleFrames = renderedFrames
+                lastRenderedSampleTimeNs = nowNs
+                statsLogTick += 1L
+
+                if (renderedFps >= 0.0 && fps >= 15.0 && (fps - renderedFps) >= 8.0) {
+                    Log.w(
+                        TAG,
+                        String.format(
+                            "render fps lag: renderedFps=%.1f netFps=%.1f renderedFrames=%d rxFrames=%d decMs=%.1f",
+                            renderedFps,
+                            fps,
+                            renderedFrames,
+                            framesReceived,
+                            decodeMs
+                        )
+                    )
+                } else if (renderedFrames > 0L && (statsLogTick == 2L || statsLogTick % 5L == 0L)) {
+                    Log.i(
+                        TAG,
+                        String.format(
+                            "stats renderedFps=%.1f netFps=%.1f renderedFrames=%d rxFrames=%d rtt=%.0fms bitrate=%.1fMbps dec=%.1fms route=%d",
+                            renderedFps,
+                            fps,
+                            renderedFrames,
+                            framesReceived,
+                            rttMs,
+                            bitrateMbps,
+                            decodeMs,
+                            routeKind
+                        )
+                    )
+                }
+
                 val stats = LiveStreamStats(
                     rttMs = rttMs,
                     jitterMs = jitterMs,
                     fps = fps,
+                    renderedFps = renderedFps,
                     bitrateMbps = bitrateMbps,
                     packetLossPct = packetLossPct,
                     framesDropped = framesDropped,
@@ -333,6 +400,7 @@ class StreamSessionManager(
     private fun handleTerminalFailure(message: String) {
         if (stoppedByUser) return
         clearTimers()
+        resetRenderedFpsTracker()
         XboxPadNative.stopStream()
 
         if (reconnectAttempt < maxReconnectAttempts) {
@@ -361,6 +429,12 @@ class StreamSessionManager(
         watchdogRunnable = null
     }
 
+    private fun resetRenderedFpsTracker() {
+        lastRenderedSampleFrames = -1L
+        lastRenderedSampleTimeNs = 0L
+        statsLogTick = 0L
+    }
+
     private fun notifyPhase(phase: StreamPhase, message: String) {
         listener?.onPhaseChanged(phase, message)
     }
@@ -369,6 +443,44 @@ class StreamSessionManager(
         private const val TAG = "StreamSession"
         const val PUBLIC_STUN_FALLBACK =
             "小米公网 STUN|stun:stun.miwifi.com:3478,腾讯公网 STUN|stun:stun.qq.com:3478,Cloudflare STUN|stun:stun.cloudflare.com:3478"
+        val LIVE_BITRATE_PRESETS: List<Int> = listOf(10, 12, 16, 24)
+
+        fun nextLiveBitrateMbps(currentMbps: Int): Int {
+            val idx = LIVE_BITRATE_PRESETS.indexOf(currentMbps)
+            if (idx >= 0) {
+                return LIVE_BITRATE_PRESETS[(idx + 1) % LIVE_BITRATE_PRESETS.size]
+            }
+            return LIVE_BITRATE_PRESETS.firstOrNull { it > currentMbps }
+                ?: LIVE_BITRATE_PRESETS.first()
+        }
+
+        fun liveBitrateButtonLabel(mbps: Int): String = when (mbps) {
+            10 -> "稳帧 10M"
+            12 -> "均衡 12M"
+            16 -> "高清 16M"
+            24 -> "极清 24M"
+            else -> "码率 ${mbps}M"
+        }
+
+        fun liveBitrateToastText(mbps: Int): String = when (mbps) {
+            10 -> "已实时切换至 10 Mbps（稳帧，不断流）"
+            12 -> "已实时切换至 12 Mbps（均衡，不断流）"
+            16 -> "已实时切换至 16 Mbps（高清，不断流）"
+            24 -> "已实时切换至 24 Mbps（极清，不断流）"
+            else -> "已实时切换至 $mbps Mbps（不断流）"
+        }
+
+        fun computeRenderedFps(
+            prevFrames: Long,
+            prevTimeNs: Long,
+            currentFrames: Long,
+            currentTimeNs: Long
+        ): Double {
+            if (prevFrames < 0L || prevTimeNs <= 0L) return -1.0
+            val dtSec = (currentTimeNs - prevTimeNs) / 1_000_000_000.0
+            if (dtSec <= 0.1 || currentFrames < prevFrames) return -1.0
+            return ((currentFrames - prevFrames).toDouble() / dtSec).coerceIn(0.0, 120.0)
+        }
 
         fun resolveProbeTargetArg(
             customIceUrl: String,

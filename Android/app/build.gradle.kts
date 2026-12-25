@@ -43,8 +43,8 @@ android {
         applicationId = "site.lynkco.xboxpad.z10"
         minSdk = 29
         targetSdk = 34
-        versionCode = 4
-        versionName = "1.0.3-z10"
+        versionCode = 5
+        versionName = "1.0.4-z10"
 
         ndk {
             abiFilters += listOf("x86_64")

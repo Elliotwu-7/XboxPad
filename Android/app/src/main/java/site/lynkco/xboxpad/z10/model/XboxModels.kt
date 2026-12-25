@@ -137,9 +137,9 @@ object NetworkStackMode {
 }
 
 data class AppSettings(
-    val resolution: Int = StreamResolution.P1080_HQ,
-    val maxBitrateMbps: Int = 24, // 4..60 Mbps (0=auto)
-    val maxVideoDelayMs: Int = 80, // 60..220 ms
+    val resolution: Int = StreamResolution.P1080,
+    val maxBitrateMbps: Int = 12, // 4..60 Mbps (0=auto)
+    val maxVideoDelayMs: Int = 140, // 60..220 ms
     val networkMode: Int = NetworkStackMode.AUTO,
     val stereoAudio: Boolean = true,
     val preferredLanguage: String = "zh-CN",
@@ -163,6 +163,7 @@ data class LiveStreamStats(
     val rttMs: Double = -1.0,
     val jitterMs: Double = -1.0,
     val fps: Double = -1.0,
+    val renderedFps: Double = -1.0,
     val bitrateMbps: Double = -1.0,
     val packetLossPct: Double = -1.0,
     val framesDropped: Long = 0,

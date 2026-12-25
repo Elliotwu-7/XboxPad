@@ -162,6 +162,14 @@ int32_t xboxpad_send_input(XboxPadHandle *handle, const XboxPadInputFrame *frame
 /// Request an immediate IDR keyframe (e.g. after foreground resume or decoder flush).
 int32_t xboxpad_request_keyframe(XboxPadHandle *handle);
 
+/// Dynamically adjust maximum video bitrate ceiling (kbps) without interrupting the stream.
+/// Pass 0 to restore automatic route-aware ceiling. Immediately emits an RTCP REMB packet.
+int32_t xboxpad_nano_set_live_bitrate_kbps(XboxPadHandle *handle, uint32_t kbps);
+
+/// Dynamically adjust maximum video jitter/reorder delay cap (ms) without interrupting the stream.
+/// Pass 0 to restore default (80ms). Applied on the next incoming video RTP packet.
+int32_t xboxpad_nano_set_live_video_delay_ms(XboxPadHandle *handle, uint32_t delay_ms);
+
 /// Send an encoded 48kHz Opus microphone frame to Xbox party/in-game voice chat. Returns 0 on success.
 int32_t xboxpad_send_mic_opus(
     XboxPadHandle *handle,

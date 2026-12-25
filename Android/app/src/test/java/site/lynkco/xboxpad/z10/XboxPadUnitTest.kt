@@ -7,9 +7,11 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import site.lynkco.xboxpad.z10.input.GamepadController
+import site.lynkco.xboxpad.z10.model.AppSettings
 import site.lynkco.xboxpad.z10.model.AuthTokenUtils
 import site.lynkco.xboxpad.z10.model.GamepadInputState
 import site.lynkco.xboxpad.z10.model.OAuthUserToken
+import site.lynkco.xboxpad.z10.model.StreamResolution
 import site.lynkco.xboxpad.z10.model.StreamingRegion
 import site.lynkco.xboxpad.z10.model.StreamingTokenBundle
 import site.lynkco.xboxpad.z10.model.XboxConsole
@@ -237,6 +239,60 @@ class XboxPadUnitTest {
             0.09f,
             GamepadController.computeEffectiveAxisDeadzone(0x1234, 0x5678, 0.09f, 0.06f),
             0.0001f
+        )
+    }
+
+    @Test
+    fun goldenDefaultsAndLiveBitrateCycleMatchV104Spec() {
+        val defaults = AppSettings()
+        assertEquals(StreamResolution.P1080, defaults.resolution)
+        assertEquals(12, defaults.maxBitrateMbps)
+        assertEquals(140, defaults.maxVideoDelayMs)
+
+        // Live bitrate cycle: 10 -> 12 -> 16 -> 24 -> 10
+        assertEquals(12, StreamSessionManager.nextLiveBitrateMbps(10))
+        assertEquals(16, StreamSessionManager.nextLiveBitrateMbps(12))
+        assertEquals(24, StreamSessionManager.nextLiveBitrateMbps(16))
+        assertEquals(10, StreamSessionManager.nextLiveBitrateMbps(24))
+        // Custom arbitrary values advance smoothly into the 4-tier cycle
+        assertEquals(10, StreamSessionManager.nextLiveBitrateMbps(8))
+        assertEquals(16, StreamSessionManager.nextLiveBitrateMbps(14))
+        assertEquals(24, StreamSessionManager.nextLiveBitrateMbps(20))
+        assertEquals(10, StreamSessionManager.nextLiveBitrateMbps(32))
+
+        // Fixed-width button labels and toasts
+        assertEquals("稳帧 10M", StreamSessionManager.liveBitrateButtonLabel(10))
+        assertEquals("均衡 12M", StreamSessionManager.liveBitrateButtonLabel(12))
+        assertEquals("高清 16M", StreamSessionManager.liveBitrateButtonLabel(16))
+        assertEquals("极清 24M", StreamSessionManager.liveBitrateButtonLabel(24))
+        assertEquals("码率 18M", StreamSessionManager.liveBitrateButtonLabel(18))
+        assertEquals(
+            "已实时切换至 10 Mbps（稳帧，不断流）",
+            StreamSessionManager.liveBitrateToastText(10)
+        )
+    }
+
+    @Test
+    fun renderedFpsComputesTrueOutputRateAndExposesPptStalls() {
+        // First sample has no baseline
+        assertEquals(-1.0, StreamSessionManager.computeRenderedFps(-1L, 0L, 60L, 1_000_000_000L), 0.001)
+        // Smooth 60 FPS playback
+        assertEquals(
+            60.0,
+            StreamSessionManager.computeRenderedFps(120L, 1_000_000_000L, 180L, 2_000_000_000L),
+            0.01
+        )
+        // PPT stall (only 2 rendered frames in 1s despite 60 network packets)
+        assertEquals(
+            2.0,
+            StreamSessionManager.computeRenderedFps(180L, 2_000_000_000L, 182L, 3_000_000_000L),
+            0.01
+        )
+        // Decoder reset / frame counter drop returns -1 instead of negative FPS
+        assertEquals(
+            -1.0,
+            StreamSessionManager.computeRenderedFps(500L, 3_000_000_000L, 10L, 4_000_000_000L),
+            0.001
         )
     }
 }

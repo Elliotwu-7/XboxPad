@@ -18,8 +18,9 @@ namespace xboxpad {
 
 namespace {
 
-constexpr size_t kMaxPendingVideoFrames = 3;
-constexpr int64_t kKeyframeThrottleNs = 400LL * 1000LL * 1000LL; // 400 ms
+constexpr size_t kMaxPendingVideoFrames = 24;
+constexpr int64_t kKeyframeThrottleNs = 800LL * 1000LL * 1000LL; // 800 ms
+constexpr int kMaxConsecutiveDequeueTimeouts = 30; // ~450 ms (30 * 15ms)
 constexpr uint32_t kFlagKeyFrame = 1;
 constexpr uint32_t kFlagCodecConfig = 2;
 
@@ -108,6 +109,8 @@ void VideoDecoder::ResetForStream(int32_t width, int32_t height) {
     }
     awaitingKeyframe_ = true;
     firstFrameNotified_ = false;
+    lastKeyframeRequestNs_ = 0;
+    overflowCount_ = 0;
     codecNeedsReset_.store(false, std::memory_order_release);
     smoothedDecodeMs_.store(-1.0, std::memory_order_relaxed);
     renderedFrames_.store(0, std::memory_order_relaxed);
@@ -127,6 +130,8 @@ void VideoDecoder::Stop(bool releaseWindow) {
     }
     awaitingKeyframe_ = true;
     firstFrameNotified_ = false;
+    lastKeyframeRequestNs_ = 0;
+    overflowCount_ = 0;
     codecNeedsReset_.store(false, std::memory_order_release);
 
     if (releaseWindow && window_ != nullptr) {
@@ -278,9 +283,15 @@ void VideoDecoder::EnqueueAccessUnit(const uint8_t* data, size_t len, int64_t pt
     frame.isKeyframe = effectiveKeyframe;
 
     bool needKeyframe = false;
+    bool didOverflow = false;
+    size_t overflowQueueSize = 0;
+    uint64_t overflowTotal = 0;
     {
         std::lock_guard<std::mutex> qlock(queueMutex_);
         if (pendingFrames_.size() >= kMaxPendingVideoFrames) {
+            didOverflow = true;
+            overflowQueueSize = pendingFrames_.size();
+            overflowTotal = ++overflowCount_;
             pendingFrames_.clear();
             if (!effectiveKeyframe) {
                 awaitingKeyframe_ = true;
@@ -290,6 +301,17 @@ void VideoDecoder::EnqueueAccessUnit(const uint8_t* data, size_t len, int64_t pt
         if (!needKeyframe) {
             pendingFrames_.push_back(std::move(frame));
         }
+    }
+
+    if (didOverflow) {
+        VDEC_LOGW(
+            "Video pending queue overflow: size=%zu limit=%zu overflows=%llu keyframe=%d needKeyframe=%d",
+            overflowQueueSize,
+            kMaxPendingVideoFrames,
+            static_cast<unsigned long long>(overflowTotal),
+            effectiveKeyframe ? 1 : 0,
+            needKeyframe ? 1 : 0
+        );
     }
 
     if (needKeyframe) {
@@ -415,6 +437,7 @@ void VideoDecoder::StopDecoderAndThreads() {
 }
 
 void VideoDecoder::InputLoop() {
+    int consecutiveDequeueTimeouts = 0;
     while (running_.load(std::memory_order_acquire)) {
         PendingFrame frame;
         {
@@ -437,17 +460,36 @@ void VideoDecoder::InputLoop() {
             break;
         }
 
-        ssize_t bufIdx = AMediaCodec_dequeueInputBuffer(dec, 10000);
+        ssize_t bufIdx = AMediaCodec_dequeueInputBuffer(dec, 15000);
         if (bufIdx < 0) {
-            // Requeue if keyframe and still running, otherwise drop old frame for low latency
-            if (frame.isKeyframe && running_.load(std::memory_order_acquire)) {
+            if (!running_.load(std::memory_order_acquire)) {
+                break;
+            }
+            // Never silently drop P-frames or keyframes: push back to queue head to preserve H.264 reference chain.
+            {
                 std::lock_guard<std::mutex> qlock(queueMutex_);
-                if (pendingFrames_.size() < kMaxPendingVideoFrames) {
-                    pendingFrames_.push_front(std::move(frame));
+                pendingFrames_.push_front(std::move(frame));
+            }
+            if (bufIdx == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
+                consecutiveDequeueTimeouts += 1;
+                if (consecutiveDequeueTimeouts >= kMaxConsecutiveDequeueTimeouts) {
+                    VDEC_LOGW(
+                        "AMediaCodec_dequeueInputBuffer timed out %d consecutive times (~%dms), triggering codec reset",
+                        consecutiveDequeueTimeouts,
+                        consecutiveDequeueTimeouts * 15
+                    );
+                    codecNeedsReset_.store(true, std::memory_order_release);
+                    break;
                 }
+            } else {
+                VDEC_LOGW("AMediaCodec_dequeueInputBuffer error=%zd, triggering codec reset", bufIdx);
+                codecNeedsReset_.store(true, std::memory_order_release);
+                break;
             }
             continue;
         }
+
+        consecutiveDequeueTimeouts = 0;
 
         size_t bufSize = 0;
         uint8_t* dst = AMediaCodec_getInputBuffer(dec, static_cast<size_t>(bufIdx), &bufSize);
