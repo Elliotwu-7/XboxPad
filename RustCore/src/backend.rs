@@ -359,13 +359,19 @@ async fn run_session(
     }
 
     let local_candidates = peer.drain_local_candidates().await?;
+    let ice_request = session.build_ice_post_request(local_candidates)?;
+    let with_ufrag = session
+        .transcript()
+        .local_candidates
+        .iter()
+        .filter(|c| c.username_fragment.is_some())
+        .count();
     crate::nano_log!(
-        "run-session posting local candidates count={}",
-        local_candidates.len()
+        "run-session posting local candidates count={} withUfrag={} format=v5-stringified",
+        session.transcript().local_candidates.len(),
+        with_ufrag
     );
-    signaling
-        .post_ice_candidates(session.build_ice_post_request(local_candidates)?)
-        .await?;
+    signaling.post_ice_candidates(ice_request).await?;
 
     let mut remote_candidates = wait_for_remote_ice(&signaling, &session, &mut stop_rx).await?;
     if session.blueprint().platform == crate::auth::Platform::Home {

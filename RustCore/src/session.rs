@@ -1,8 +1,8 @@
 use crate::error::NanoError;
 use crate::protocol::{
-    HttpRequestSpec, IceCandidate, IceCandidateInput, IceExchangeBody, SdpExchangeResponse,
-    SdpOfferBody, SessionBlueprint, SessionConfiguration, SessionEndpoints, SessionPlayResponse,
-    StreamRequest,
+    extract_ice_ufrag_from_sdp, HttpRequestSpec, IceCandidate, IceCandidateInput, IceExchangeBody,
+    SdpExchangeResponse, SdpOfferBody, SessionBlueprint, SessionConfiguration, SessionEndpoints,
+    SessionPlayResponse, StreamRequest,
 };
 use crate::stats::StreamStats;
 use crate::transport::{SignalingStep, SignalingTranscript};
@@ -242,7 +242,27 @@ impl NanoWebRtcSession {
         &mut self,
         candidates: impl IntoIterator<Item = IceCandidate>,
     ) -> Result<HttpRequestSpec, NanoError> {
-        let body = IceExchangeBody::from_local_candidates(candidates);
+        let local_offer = self.transcript.local_offer.as_deref();
+        let enriched: Vec<IceCandidate> = candidates
+            .into_iter()
+            .map(|cand| {
+                if cand
+                    .username_fragment
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some()
+                {
+                    cand
+                } else if let Some(offer) = local_offer {
+                    let ufrag = extract_ice_ufrag_from_sdp(offer, &cand.sdp_mid);
+                    cand.with_username_fragment(ufrag)
+                } else {
+                    cand
+                }
+            })
+            .collect();
+        let body = IceExchangeBody::from_local_candidates(enriched);
         for candidate in &body.candidates {
             self.transcript.record_local_candidate(candidate.clone());
         }
@@ -397,5 +417,49 @@ impl NanoWebRtcSession {
             return Err(NanoError::InvalidState("session is closed"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{AuthBundle, Platform, StreamingTokenSnapshot};
+    use crate::protocol::default_stream_request;
+
+    #[test]
+    fn build_ice_post_request_enriches_ufrag_from_local_offer() {
+        let mut auth = AuthBundle::default();
+        auth.home = Some(StreamingTokenSnapshot {
+            gs_token: "gs-tok".to_owned(),
+            base_uri: "https://uks.core.gssv-play-prod.xboxlive.com".to_owned(),
+            created_at_ms: None,
+            expires_at_ms: None,
+        });
+        let req = default_stream_request(Platform::Home, "FD00112233445566");
+        let mut session = NanoWebRtcSession::from_request(&auth, req).expect("session");
+        session.set_remote_session_id("sess-123");
+        session
+            .record_local_offer(
+                "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:0\r\na=ice-ufrag:offerUfrag99\r\n",
+            )
+            .expect("offer");
+
+        let http_req = session
+            .build_ice_post_request(vec![IceCandidate::new(
+                "candidate:1 1 udp 16777215 198.51.100.8 49152 typ relay raddr 0.0.0.0 rport 50000",
+                "0",
+                0,
+            )])
+            .expect("ice post");
+
+        let body_str = http_req.body.expect("ice body");
+        let outer: serde_json::Value = serde_json::from_str(&body_str).expect("outer json");
+        let arr = outer["candidates"].as_array().expect("candidates array");
+        assert_eq!(arr.len(), 2);
+        let inner: serde_json::Value =
+            serde_json::from_str(arr[0].as_str().expect("string elem")).expect("inner json");
+        assert_eq!(inner["usernameFragment"].as_str(), Some("offerUfrag99"));
+        assert_eq!(inner["sdpMLineIndex"].as_u64(), Some(0));
+        assert_eq!(arr[1].as_str(), Some("a=end-of-candidates"));
     }
 }

@@ -876,7 +876,7 @@ impl RealNanoPeerConnection {
             candidate: normalized,
             sdp_mid: Some(sdp_mid),
             sdp_mline_index: Some(candidate.sdp_mline_index.parse::<u16>().unwrap_or(0)),
-            username_fragment: None,
+            username_fragment: candidate.username_fragment.clone(),
         };
         self.pc
             .add_ice_candidate(init)
@@ -2472,11 +2472,12 @@ fn candidate_ip_family(candidate_line: &str) -> &'static str {
 }
 
 fn candidate_to_protocol_candidate(init: &RTCIceCandidateInit) -> Option<IceCandidate> {
-    let candidate = init.candidate.trim();
-    if candidate.is_empty() || candidate == "a=end-of-candidates" {
+    let raw = init.candidate.trim();
+    if raw.is_empty() || raw == "a=end-of-candidates" {
         return None;
     }
-    if candidate.contains("UDP") && candidate.contains("tcptype") {
+    let candidate = raw.strip_prefix("a=").unwrap_or(raw).trim();
+    if candidate.is_empty() || (candidate.contains("UDP") && candidate.contains("tcptype")) {
         return None;
     }
     // webrtc-rs 0.17.x hardcodes `sdp_mid: Some("")` in `RTCIceCandidate::to_json()`.
@@ -2490,11 +2491,20 @@ fn candidate_to_protocol_candidate(init: &RTCIceCandidateInit) -> Option<IceCand
         .filter(|s| !s.is_empty())
         .unwrap_or("0")
         .to_owned();
-    Some(IceCandidate::new(
-        candidate.to_owned(),
-        sdp_mid,
-        init.sdp_mline_index.unwrap_or(0) as u32,
-    ))
+    let ufrag = init
+        .username_fragment
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(
+        IceCandidate::new(
+            candidate.to_owned(),
+            sdp_mid,
+            init.sdp_mline_index.unwrap_or(0) as u32,
+        )
+        .with_username_fragment(ufrag),
+    )
 }
 
 fn json_message_type(value: &str) -> Option<String> {
@@ -3358,14 +3368,16 @@ mod tests {
     #[test]
     fn candidate_to_protocol_normalizes_empty_sdp_mid_and_remote_a_prefix() {
         let init_empty_mid = RTCIceCandidateInit {
-            candidate: "candidate:123 1 udp 16777215 1.2.3.4 49152 typ relay raddr 0.0.0.0 rport 54321".to_owned(),
+            candidate: "a=candidate:123 1 udp 16777215 1.2.3.4 49152 typ relay raddr 0.0.0.0 rport 54321".to_owned(),
             sdp_mid: Some(String::new()),
             sdp_mline_index: Some(0),
-            username_fragment: None,
+            username_fragment: Some("ufragTest".to_owned()),
         };
         let converted = candidate_to_protocol_candidate(&init_empty_mid).expect("valid relay");
+        assert!(converted.candidate.starts_with("candidate:123 "));
         assert_eq!(converted.sdp_mid, "0");
         assert_eq!(converted.sdp_mline_index, "0");
+        assert_eq!(converted.username_fragment.as_deref(), Some("ufragTest"));
         assert_eq!(candidate_ip_family(&converted.candidate), "v4-pub");
 
         let init_explicit_mid = RTCIceCandidateInit {

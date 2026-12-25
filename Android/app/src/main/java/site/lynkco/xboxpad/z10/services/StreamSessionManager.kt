@@ -299,6 +299,13 @@ class StreamSessionManager(
             handleTerminalFailure(message.ifBlank { "连接中断 ($stage)" })
             return
         }
+        if (lower == "ice-exchanged") {
+            startIceWatchdog(15_000L)
+            if (message.isNotBlank()) {
+                notifyPhase(StreamPhase.CONNECTING, message)
+            }
+            return
+        }
         if (lower == "streaming" || lower == "connected") {
             notifyPhase(StreamPhase.CONNECTING, "WebRTC 通道已建立，等待首帧硬件解码")
             return
@@ -308,7 +315,7 @@ class StreamSessionManager(
         }
     }
 
-    private fun startIceWatchdog() {
+    private fun startIceWatchdog(timeoutMs: Long = 24_000L) {
         watchdogRunnable?.let { mainHandler.removeCallbacks(it) }
         val r = Runnable {
             watchdogRunnable = null
@@ -320,7 +327,7 @@ class StreamSessionManager(
             }
         }
         watchdogRunnable = r
-        mainHandler.postDelayed(r, 18_000L)
+        mainHandler.postDelayed(r, timeoutMs)
     }
 
     private fun handleTerminalFailure(message: String) {

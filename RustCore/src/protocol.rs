@@ -184,6 +184,7 @@ pub struct IceCandidate {
     pub sdp_mid: String,
     pub sdp_mline_index: String,
     pub message_type: &'static str,
+    pub username_fragment: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -656,12 +657,33 @@ impl SdpOfferBody {
 
 impl IceCandidate {
     pub fn new(candidate: impl Into<String>, sdp_mid: impl Into<String>, index: u32) -> Self {
+        let raw_cand = candidate.into();
+        let trimmed = raw_cand.trim();
+        let normalized_cand = if trimmed == "a=end-of-candidates" {
+            trimmed.to_owned()
+        } else {
+            trimmed.strip_prefix("a=").unwrap_or(trimmed).to_owned()
+        };
+        let raw_mid = sdp_mid.into();
+        let normalized_mid = if raw_mid.trim().is_empty() {
+            "0".to_owned()
+        } else {
+            raw_mid.trim().to_owned()
+        };
         Self {
-            candidate: candidate.into(),
-            sdp_mid: sdp_mid.into(),
+            candidate: normalized_cand,
+            sdp_mid: normalized_mid,
             sdp_mline_index: index.to_string(),
             message_type: "iceCandidate",
+            username_fragment: None,
         }
+    }
+
+    pub fn with_username_fragment(mut self, ufrag: Option<String>) -> Self {
+        self.username_fragment = ufrag
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self
     }
 
     pub fn end_of_candidates() -> Self {
@@ -676,14 +698,83 @@ impl IceCandidate {
         self.candidate.contains("UDP") && self.candidate.contains("tcptype")
     }
 
+    /// Serializes a single candidate payload object for the GSSV v5 `/ice` batch endpoint:
+    /// `{"candidate":"candidate:...","sdpMid":"0","sdpMLineIndex":0,"usernameFragment":"..."}`
     pub fn to_json(&self) -> String {
-        json_object(vec![
-            field("candidate", json_string(&self.candidate)),
-            field("messageType", json_string(self.message_type)),
-            field("sdpMLineIndex", json_string(&self.sdp_mline_index)),
-            field("sdpMid", json_string(&self.sdp_mid)),
-        ])
+        let trimmed = self.candidate.trim();
+        let cand_line = trimmed.strip_prefix("a=").unwrap_or(trimmed);
+        let sdp_mid = if self.sdp_mid.trim().is_empty() {
+            "0"
+        } else {
+            self.sdp_mid.trim()
+        };
+        let mline_index = self.sdp_mline_index.trim().parse::<u32>().unwrap_or(0);
+        let mut fields = vec![
+            field("candidate", json_string(cand_line)),
+            field("sdpMid", json_string(sdp_mid)),
+            field("sdpMLineIndex", mline_index.to_string()),
+        ];
+        if let Some(ufrag) = self
+            .username_fragment
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            fields.push(field("usernameFragment", json_string(ufrag)));
+        }
+        json_object(fields)
     }
+}
+
+/// Extracts `a=ice-ufrag:` from an SDP offer, preferring the media section matching `target_mid`
+/// and falling back to session-level or the first `a=ice-ufrag:` line in the SDP.
+pub fn extract_ice_ufrag_from_sdp(sdp: &str, target_mid: &str) -> Option<String> {
+    let want_mid = target_mid.trim();
+    let mut in_media = false;
+    let mut session_ufrag: Option<String> = None;
+    let mut first_ufrag: Option<String> = None;
+    let mut current_mid: Option<String> = None;
+    let mut current_ufrag: Option<String> = None;
+
+    for raw_line in sdp.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("m=") {
+            if in_media && current_mid.as_deref() == Some(want_mid) {
+                if let Some(u) = current_ufrag.clone() {
+                    return Some(u);
+                }
+            }
+            in_media = true;
+            current_mid = None;
+            current_ufrag = None;
+            continue;
+        }
+        if let Some(mid) = line.strip_prefix("a=mid:") {
+            let mid = mid.trim();
+            if !mid.is_empty() {
+                current_mid = Some(mid.to_owned());
+            }
+        } else if let Some(ufrag) = line.strip_prefix("a=ice-ufrag:") {
+            let ufrag = ufrag.trim();
+            if !ufrag.is_empty() {
+                if first_ufrag.is_none() {
+                    first_ufrag = Some(ufrag.to_owned());
+                }
+                if !in_media {
+                    session_ufrag = Some(ufrag.to_owned());
+                } else {
+                    current_ufrag = Some(ufrag.to_owned());
+                }
+            }
+        }
+    }
+
+    if in_media && current_mid.as_deref() == Some(want_mid) {
+        if let Some(u) = current_ufrag {
+            return Some(u);
+        }
+    }
+    session_ufrag.or(first_ufrag)
 }
 
 impl IceCandidateInput {
@@ -725,19 +816,20 @@ impl IceExchangeBody {
     }
 
     pub fn to_json(&self) -> String {
-        json_object(vec![
-            field("messageType", json_string("iceCandidate")),
-            field(
-                "candidate",
-                json_array(self.candidates.iter().map(IceCandidate::to_json).collect()),
-            ),
-        ])
+        let mut items: Vec<String> = self
+            .candidates
+            .iter()
+            .map(|candidate| json_string(&candidate.to_json()))
+            .collect();
+        items.push(json_string("a=end-of-candidates"));
+        json_object(vec![field("candidates", json_array(items))])
     }
 
     pub fn from_json(value: &str) -> Result<Vec<IceCandidate>, NanoError> {
         let parsed = parse_json(value)?;
         let exchange = parsed
             .get("exchangeResponse")
+            .or_else(|| parsed.get("candidates"))
             .or_else(|| parsed.get("candidate"))
             .ok_or_else(|| NanoError::Json("missing ICE exchangeResponse".to_owned()))?;
 
@@ -754,7 +846,29 @@ impl IceExchangeBody {
         };
 
         let mut candidates = Vec::new();
-        for item in list {
+        for raw_item in list {
+            let owned_item;
+            let item = if let Some(text) = raw_item.as_str() {
+                let trimmed = text.trim();
+                if trimmed.is_empty() || trimmed == "a=end-of-candidates" {
+                    continue;
+                }
+                if let Ok(parsed_inner) = serde_json::from_str::<Value>(trimmed) {
+                    owned_item = parsed_inner;
+                    &owned_item
+                } else {
+                    let cand_line = trimmed.strip_prefix("a=").unwrap_or(trimmed);
+                    if cand_line.starts_with("candidate:")
+                        && !(cand_line.contains("UDP") && cand_line.contains("tcptype"))
+                    {
+                        candidates.push(IceCandidate::new(cand_line.to_owned(), "0", 0));
+                    }
+                    continue;
+                }
+            } else {
+                raw_item
+            };
+
             let Some(candidate) = item.get("candidate").and_then(Value::as_str) else {
                 continue;
             };
@@ -767,14 +881,26 @@ impl IceExchangeBody {
             let sdp_mid = item
                 .get("sdpMid")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or("0")
                 .to_owned();
             let index = item
                 .get("sdpMLineIndex")
-                .and_then(Value::as_str)
-                .and_then(|value| value.parse::<u32>().ok())
+                .and_then(|v| {
+                    v.as_u64()
+                        .map(|n| n as u32)
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u32>().ok()))
+                })
                 .unwrap_or(0);
-            candidates.push(IceCandidate::new(candidate.to_owned(), sdp_mid, index));
+            let ufrag = item
+                .get("usernameFragment")
+                .and_then(Value::as_str)
+                .map(|s| s.to_owned());
+            candidates.push(
+                IceCandidate::new(candidate.to_owned(), sdp_mid, index)
+                    .with_username_fragment(ufrag),
+            );
         }
 
         Ok(candidates)
@@ -1132,4 +1258,128 @@ fn escape_json(value: &str) -> String {
 
 fn parse_json(value: &str) -> Result<Value, NanoError> {
     serde_json::from_str::<Value>(value).map_err(|error| NanoError::Json(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_ice_ufrag_matches_target_mid_and_falls_back() {
+        let sdp = "v=0\r\n\
+            o=- 1 2 IN IP4 127.0.0.1\r\n\
+            s=-\r\n\
+            m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+            a=mid:0\r\n\
+            a=ice-ufrag:ufragVideo0\r\n\
+            m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+            a=mid:1\r\n\
+            a=ice-ufrag:ufragAudio1\r\n";
+
+        assert_eq!(
+            extract_ice_ufrag_from_sdp(sdp, "0").as_deref(),
+            Some("ufragVideo0")
+        );
+        assert_eq!(
+            extract_ice_ufrag_from_sdp(sdp, "1").as_deref(),
+            Some("ufragAudio1")
+        );
+        // Unknown mid falls back to first global/media ufrag
+        assert_eq!(
+            extract_ice_ufrag_from_sdp(sdp, "9").as_deref(),
+            Some("ufragVideo0")
+        );
+
+        let session_level_sdp = "v=0\r\na=ice-ufrag:sessUfrag\r\nm=video 9 RTP/AVP 96\r\na=mid:0\r\n";
+        assert_eq!(
+            extract_ice_ufrag_from_sdp(session_level_sdp, "0").as_deref(),
+            Some("sessUfrag")
+        );
+    }
+
+    #[test]
+    fn ice_exchange_body_serializes_modern_gssv_v5_stringified_format() {
+        let c1 = IceCandidate::new(
+            "a=candidate:1 1 udp 16777215 198.51.100.10 49152 typ relay raddr 0.0.0.0 rport 54321",
+            "0",
+            0,
+        )
+        .with_username_fragment(Some("ufragAbcd".to_owned()));
+        let c2 = IceCandidate::new(
+            "candidate:2 1 udp 2122260223 192.0.2.5 50000 typ host",
+            "",
+            0,
+        )
+        .with_username_fragment(Some("ufragAbcd".to_owned()));
+
+        let body = IceExchangeBody::from_local_candidates(vec![
+            c1,
+            c2,
+            IceCandidate::end_of_candidates(),
+        ]);
+        let serialized = body.to_json();
+        let root: Value = serde_json::from_str(&serialized).expect("valid outer JSON");
+
+        // 1. Top-level uses "candidates" (plural), no "messageType" or singular "candidate"
+        assert!(root.get("messageType").is_none());
+        assert!(root.get("candidate").is_none());
+        let arr = root
+            .get("candidates")
+            .and_then(Value::as_array)
+            .expect("candidates array");
+        assert_eq!(arr.len(), 3);
+
+        // 2 & 3 & 4. Elements are JSON-encoded strings with integer sdpMLineIndex, ufrag, no a=, no messageType
+        let first_str = arr[0].as_str().expect("stringified candidate 0");
+        let first_obj: Value = serde_json::from_str(first_str).expect("valid inner JSON 0");
+        assert!(first_obj
+            .get("candidate")
+            .and_then(Value::as_str)
+            .unwrap()
+            .starts_with("candidate:1 1 udp "));
+        assert_eq!(first_obj.get("sdpMid").and_then(Value::as_str), Some("0"));
+        assert_eq!(
+            first_obj.get("sdpMLineIndex").and_then(Value::as_u64),
+            Some(0)
+        );
+        assert!(first_obj.get("sdpMLineIndex").unwrap().is_u64());
+        assert_eq!(
+            first_obj.get("usernameFragment").and_then(Value::as_str),
+            Some("ufragAbcd")
+        );
+        assert!(first_obj.get("messageType").is_none());
+
+        let second_obj: Value =
+            serde_json::from_str(arr[1].as_str().expect("stringified candidate 1"))
+                .expect("valid inner JSON 1");
+        assert_eq!(second_obj.get("sdpMid").and_then(Value::as_str), Some("0"));
+
+        // 5. Trailing literal end-of-candidates marker
+        assert_eq!(arr[2].as_str(), Some("a=end-of-candidates"));
+
+        // Round-trip parse compatibility
+        let parsed_back = IceExchangeBody::from_json(&serialized).expect("round-trip parse");
+        assert_eq!(parsed_back.len(), 2);
+        assert_eq!(
+            parsed_back[0].username_fragment.as_deref(),
+            Some("ufragAbcd")
+        );
+    }
+
+    #[test]
+    fn ice_exchange_body_from_json_supports_object_and_stringified_exchange_responses() {
+        let obj_payload = r#"{"exchangeResponse":"[{\"candidate\":\"candidate:1 1 udp 100 198.51.100.2 9002 typ host\",\"sdpMid\":\"0\",\"sdpMLineIndex\":\"0\"},{\"candidate\":\"a=end-of-candidates\",\"sdpMid\":\"0\",\"sdpMLineIndex\":\"0\"}]"}"#;
+        let parsed_obj = IceExchangeBody::from_json(obj_payload).expect("parse object array");
+        assert_eq!(parsed_obj.len(), 1);
+        assert_eq!(parsed_obj[0].sdp_mid, "0");
+        assert_eq!(parsed_obj[0].sdp_mline_index, "0");
+
+        let str_payload = r#"{"exchangeResponse":["{\"candidate\":\"candidate:9 1 udp 200 198.51.100.3 9002 typ srflx\",\"sdpMid\":\"0\",\"sdpMLineIndex\":0,\"usernameFragment\":\"remUfrag\"}","a=end-of-candidates"]}"#;
+        let parsed_str = IceExchangeBody::from_json(str_payload).expect("parse string array");
+        assert_eq!(parsed_str.len(), 1);
+        assert_eq!(
+            parsed_str[0].username_fragment.as_deref(),
+            Some("remUfrag")
+        );
+    }
 }
