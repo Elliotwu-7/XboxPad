@@ -363,14 +363,32 @@ class StreamSessionManager(
         const val PUBLIC_STUN_FALLBACK =
             "小米公网 STUN|stun:stun.miwifi.com:3478,腾讯公网 STUN|stun:stun.qq.com:3478,Cloudflare STUN|stun:stun.cloudflare.com:3478"
 
-        suspend fun probeRelayNodes(customIceUrl: String = ""): List<RelayNodeProbe> =
+        fun resolveProbeTargetArg(
+            customIceUrl: String,
+            useBuiltInRelay: Boolean,
+            hasBuiltInIce: Boolean
+        ): String {
+            val trimmed = customIceUrl.trim()
+            return when {
+                trimmed.isNotEmpty() -> trimmed
+                useBuiltInRelay && hasBuiltInIce -> ""
+                else -> PUBLIC_STUN_FALLBACK
+            }
+        }
+
+        fun relayNodeBadgeLabel(isBuiltIn: Boolean): String =
+            if (isBuiltIn) "内置加速" else "自定义"
+
+        suspend fun probeRelayNodes(
+            customIceUrl: String = "",
+            useBuiltInRelay: Boolean = true
+        ): List<RelayNodeProbe> =
             withContext(Dispatchers.IO) {
-                val trimmed = customIceUrl.trim()
-                val arg = when {
-                    trimmed.isNotEmpty() -> trimmed
-                    XboxPadNative.hasBuiltinIce() -> ""
-                    else -> PUBLIC_STUN_FALLBACK
-                }
+                val arg = resolveProbeTargetArg(
+                    customIceUrl = customIceUrl,
+                    useBuiltInRelay = useBuiltInRelay,
+                    hasBuiltInIce = XboxPadNative.hasBuiltinIce()
+                )
                 parseRelayProbeJson(XboxPadNative.probeRelayNodesJson(arg))
             }
 

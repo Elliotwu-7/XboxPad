@@ -101,17 +101,41 @@ class XboxPadUnitTest {
     fun relayProbeJsonParserExtractsSafeDisplayFields() {
         val json = """
             [
-              {"index":1,"location":"中国 · 北京","rttMs":18,"reachable":true,"isBuiltIn":false,"transport":"UDP"},
-              {"index":2,"location":"美国","rttMs":-1,"reachable":false,"isBuiltIn":false,"transport":""}
+              {"index":1,"location":"中国 · 广州主节点","rttMs":18,"reachable":true,"isBuiltIn":true,"transport":"UDP"},
+              {"index":2,"location":"自建节点 #2","rttMs":-1,"reachable":false,"isBuiltIn":false,"transport":""}
             ]
         """.trimIndent()
         val parsed = StreamSessionManager.parseRelayProbeJson(json)
         assertEquals(2, parsed.size)
-        assertEquals("中国 · 北京", parsed[0].location)
+        assertEquals("中国 · 广州主节点", parsed[0].location)
         assertEquals(18L, parsed[0].rttMs)
         assertTrue(parsed[0].reachable)
+        assertTrue(parsed[0].isBuiltIn)
         assertEquals("UDP", parsed[0].transport)
+        assertEquals("内置加速", StreamSessionManager.relayNodeBadgeLabel(parsed[0].isBuiltIn))
         assertFalse(parsed[1].reachable)
+        assertFalse(parsed[1].isBuiltIn)
+        assertEquals("自定义", StreamSessionManager.relayNodeBadgeLabel(parsed[1].isBuiltIn))
+    }
+
+    @Test
+    fun relayProbeTargetArgPrioritizesCustomThenBuiltInThenFallback() {
+        assertEquals(
+            "stun:custom.example:3478",
+            StreamSessionManager.resolveProbeTargetArg("  stun:custom.example:3478 ", true, true)
+        )
+        assertEquals(
+            "",
+            StreamSessionManager.resolveProbeTargetArg("", useBuiltInRelay = true, hasBuiltInIce = true)
+        )
+        assertEquals(
+            StreamSessionManager.PUBLIC_STUN_FALLBACK,
+            StreamSessionManager.resolveProbeTargetArg("", useBuiltInRelay = false, hasBuiltInIce = true)
+        )
+        assertEquals(
+            StreamSessionManager.PUBLIC_STUN_FALLBACK,
+            StreamSessionManager.resolveProbeTargetArg("", useBuiltInRelay = true, hasBuiltInIce = false)
+        )
     }
 
     @Test

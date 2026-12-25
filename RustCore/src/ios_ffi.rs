@@ -323,6 +323,58 @@ unsafe fn cstr_to_string(ptr: *const c_char) -> String {
     CStr::from_ptr(ptr).to_string_lossy().into_owned()
 }
 
+fn parse_builtin_ice_servers(
+    builtin_nodes: &str,
+    builtin_user: Option<String>,
+    builtin_pass: Option<String>,
+) -> Vec<IceServer> {
+    let mut out = Vec::new();
+    let mut seen_stun_hosts = std::collections::HashSet::new();
+    for raw_entry in builtin_nodes.split(|c| c == ',' || c == ';' || c == '\n') {
+        let trimmed = raw_entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let entry = match trimmed.split_once('|') {
+            Some((_label, addr)) => addr.trim(),
+            None => trimmed,
+        };
+        if entry.is_empty() {
+            continue;
+        }
+        let host_port = entry
+            .strip_prefix("turns:")
+            .or_else(|| entry.strip_prefix("turn:"))
+            .or_else(|| entry.strip_prefix("stuns:"))
+            .or_else(|| entry.strip_prefix("stun:"))
+            .unwrap_or(entry);
+        let stun_host = host_port.split('?').next().unwrap_or(host_port).trim();
+        if !stun_host.is_empty() && seen_stun_hosts.insert(stun_host.to_ascii_lowercase()) {
+            out.push(IceServer {
+                urls: format!("stun:{stun_host}"),
+                username: None,
+                credential: None,
+            });
+        }
+        if builtin_user.is_some()
+            || builtin_pass.is_some()
+            || entry.starts_with("turn:")
+            || entry.starts_with("turns:")
+        {
+            out.push(IceServer {
+                urls: if entry.starts_with("turn:") || entry.starts_with("turns:") {
+                    entry.to_owned()
+                } else {
+                    format!("turn:{host_port}")
+                },
+                username: builtin_user.clone(),
+                credential: builtin_pass.clone(),
+            });
+        }
+    }
+    out
+}
+
 fn build_session_config(
     raw: &XboxPadConfig,
     sink: Arc<CallbackSink>,
@@ -398,40 +450,11 @@ fn build_session_config(
         if let Some(builtin_nodes) = unseal_builtin_str(BUILTIN_RELAY_NODES_SEALED, 1) {
             let builtin_user = unseal_builtin_str(BUILTIN_RELAY_USER_SEALED, 2);
             let builtin_pass = unseal_builtin_str(BUILTIN_RELAY_PASS_SEALED, 3);
-            for raw_entry in builtin_nodes.split(|c| c == ',' || c == ';' || c == '\n') {
-                let trimmed = raw_entry.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let entry = match trimmed.split_once('|') {
-                    Some((_label, addr)) => addr.trim(),
-                    None => trimmed,
-                };
-                if entry.is_empty() {
-                    continue;
-                }
-                let host_port = entry
-                    .strip_prefix("turn:")
-                    .or_else(|| entry.strip_prefix("stun:"))
-                    .unwrap_or(entry);
-                let stun_host = host_port.split('?').next().unwrap_or(host_port);
-                extra_ice_servers.push(IceServer {
-                    urls: format!("stun:{stun_host}"),
-                    username: None,
-                    credential: None,
-                });
-                if builtin_user.is_some() || builtin_pass.is_some() || entry.starts_with("turn:") {
-                    extra_ice_servers.push(IceServer {
-                        urls: if entry.starts_with("turn:") || entry.starts_with("turns:") {
-                            entry.to_owned()
-                        } else {
-                            format!("turn:{host_port}")
-                        },
-                        username: builtin_user.clone(),
-                        credential: builtin_pass.clone(),
-                    });
-                }
-            }
+            extra_ice_servers.extend(parse_builtin_ice_servers(
+                &builtin_nodes,
+                builtin_user,
+                builtin_pass,
+            ));
         }
     } else {
         let user_opt = if ice_server_username.trim().is_empty() {
@@ -1433,6 +1456,38 @@ mod tests {
         assert_eq!(format_geo_label("JP", "Japan", "Tokyo", "Tokyo"), "日本 · 东京");
         assert_eq!(format_geo_label("SG", "Singapore", "Singapore", "Singapore"), "新加坡");
         assert_eq!(format_geo_label("US", "United States", "California", "Los Angeles"), "美国 · 洛杉矶");
+    }
+
+    #[test]
+    fn builtin_ice_parser_deduplicates_stun_hosts_across_udp_and_tcp() {
+        let servers = parse_builtin_ice_servers(
+            "主节点|turn:relay-a.example:3478?transport=udp,\
+             主节点|turn:relay-a.example:3478?transport=tcp,\
+             备节点|turn:relay-b.example:3478?transport=udp,\
+             备节点|turn:relay-b.example:3478?transport=tcp",
+            Some("testuser".to_owned()),
+            Some("testpass".to_owned()),
+        );
+        let stun_urls: Vec<&str> = servers
+            .iter()
+            .filter(|s| s.urls.starts_with("stun:"))
+            .map(|s| s.urls.as_str())
+            .collect();
+        let turn_urls: Vec<&str> = servers
+            .iter()
+            .filter(|s| s.urls.starts_with("turn:"))
+            .map(|s| s.urls.as_str())
+            .collect();
+        assert_eq!(
+            stun_urls,
+            vec!["stun:relay-a.example:3478", "stun:relay-b.example:3478"]
+        );
+        assert_eq!(turn_urls.len(), 4);
+        assert!(servers
+            .iter()
+            .filter(|s| s.urls.starts_with("turn:"))
+            .all(|s| s.username.as_deref() == Some("testuser")
+                && s.credential.as_deref() == Some("testpass")));
     }
 
     #[test]

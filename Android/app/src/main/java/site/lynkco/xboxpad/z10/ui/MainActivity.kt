@@ -67,6 +67,7 @@ class MainActivity : AppCompatActivity() {
     private var cloudFilter: Int = 0 // 0=all, 1=recent, 2=favorites
     private var cloudSearchQuery: String = ""
     private var relayProbes: List<RelayNodeProbe> = emptyList()
+    private var stunProbing: Boolean = false
     private var connectedDevices: List<ConnectedGamepadInfo> = emptyList()
     private var selectedRumbleDeviceId: Int = -1
     private var loginJob: Job? = null
@@ -396,6 +397,8 @@ class MainActivity : AppCompatActivity() {
         } else if (currentTab == TAB_GAMEPAD) {
             refreshXkeyStatus()
             gamepadController.refreshDevices()
+        } else if (currentTab == TAB_SETTINGS && relayProbes.isEmpty() && !stunProbing) {
+            runNetworkStunProbe()
         }
     }
 
@@ -1518,7 +1521,88 @@ class MainActivity : AppCompatActivity() {
             background = makeCardDrawable(this@MainActivity, UiColors.BG_SURFACE, UiColors.BORDER_SUBTLE, 14)
             setPadding(dp(24), dp(20), dp(24), dp(20))
         }
-        iceUrlEdit = makeFormInput(iceCard, "自定义 STUN / TURN 地址（可选，留空自动探测公网 STUN）", "例如 stun:stun.miwifi.com:3478 或 turn:host:3478", settings.customIceUrl, false)
+
+        // Built-in STUN/TURN Relay Penetration Status & Switch
+        val hasBuiltIn = XboxPadNative.hasBuiltinIce()
+        val builtinBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = makeCardDrawable(
+                this@MainActivity,
+                fillColor = if (hasBuiltIn) UiColors.BG_ELEVATED else UiColors.BG_INPUT,
+                borderColor = if (hasBuiltIn) Color.parseColor("#1D4D3F") else UiColors.BORDER_SUBTLE,
+                radiusDp = 12
+            )
+            setPadding(dp(18), dp(14), dp(18), dp(14))
+        }
+        val builtinInfoCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val builtinTitleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        builtinTitleRow.addView(TextView(this).apply {
+            text = "内置公网中继穿透 (STUN/TURN)"
+            setTextColor(UiColors.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        })
+        builtinTitleRow.addView(
+            makePillBadge(
+                this,
+                if (hasBuiltIn) "已封入双节点" else "开源模式",
+                if (hasBuiltIn) UiColors.EMERALD_BRIGHT else UiColors.AMBER,
+                if (hasBuiltIn) UiColors.EMERALD_SOFT else UiColors.AMBER_SOFT,
+                if (hasBuiltIn) Color.parseColor("#1D4D3F") else UiColors.BORDER_SUBTLE
+            ),
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(10) }
+        )
+        builtinInfoCol.addView(builtinTitleRow)
+        builtinInfoCol.addView(
+            makeBodyLabel(
+                this,
+                if (hasBuiltIn) {
+                    "自定义地址留空即自动使用内置双节点，支持 UDP/TCP 跨网穿透与中继回退"
+                } else {
+                    "当前为开源纯净构建，如需跨网中继可在下方填写自定义 STUN/TURN 服务器"
+                },
+                12.5f,
+                UiColors.TEXT_SECONDARY
+            ),
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4) }
+        )
+        builtinBanner.addView(builtinInfoCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val builtinSwitch = SwitchCompat(this).apply {
+            isChecked = settings.useBuiltInRelay
+            isEnabled = hasBuiltIn
+            applyEmeraldSwitchColors(this)
+            setOnCheckedChangeListener { _, checked ->
+                updateSettings(settings.copy(useBuiltInRelay = checked))
+                if (settings.customIceUrl.isBlank()) {
+                    runNetworkStunProbe()
+                }
+            }
+        }
+        builtinBanner.addView(builtinSwitch, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(12) })
+        iceCard.addView(builtinBanner, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(12) })
+
+        val customUrlLabel = if (hasBuiltIn) {
+            "自定义 STUN / TURN 地址（可选，留空自动使用内置双节点）"
+        } else {
+            "自定义 STUN / TURN 地址（可选，留空自动探测公网 STUN）"
+        }
+        iceUrlEdit = makeFormInput(iceCard, customUrlLabel, "例如 turn:host:3478 或 stun:host:3478", settings.customIceUrl, false)
         iceUserEdit = makeFormInput(iceCard, "TURN 用户名（可选）", "留空跳过认证", settings.customIceUser, false)
         icePassEdit = makeFormInput(iceCard, "TURN 凭据（可选）", "留空跳过认证", settings.customIcePass, true)
 
@@ -1578,19 +1662,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun runNetworkStunProbe() {
+        if (stunProbing) return
+        stunProbing = true
         stunProbeStatusText.text = "正在并发探测 STUN 节点延迟..."
         stunProbeResultsContainer.removeAllViews()
         uiScope.launch {
-            val results = StreamSessionManager.probeRelayNodes(settings.customIceUrl)
-            relayProbes = results
-            val reachableCount = results.count { it.reachable }
-            Log.i(TAG, "STUN probe completed: total=${results.size} reachable=$reachableCount results=$results")
-            stunProbeStatusText.text = if (results.isEmpty()) {
-                "未返回可用节点，请检查网络连接"
-            } else {
-                "探测完成：$reachableCount / ${results.size} 个节点可达"
+            try {
+                val results = StreamSessionManager.probeRelayNodes(
+                    customIceUrl = settings.customIceUrl,
+                    useBuiltInRelay = settings.useBuiltInRelay
+                )
+                relayProbes = results
+                val reachableCount = results.count { it.reachable }
+                Log.i(TAG, "STUN probe completed: total=${results.size} reachable=$reachableCount results=$results")
+                stunProbeStatusText.text = if (results.isEmpty()) {
+                    "未返回可用节点，请检查网络连接"
+                } else {
+                    "探测完成：$reachableCount / ${results.size} 个节点可达"
+                }
+                renderStunProbeResults()
+            } finally {
+                stunProbing = false
             }
-            renderStunProbeResults()
         }
     }
 
@@ -1603,13 +1696,35 @@ class MainActivity : AppCompatActivity() {
                 background = makeCardDrawable(this@MainActivity, UiColors.BG_ELEVATED, UiColors.BORDER_SUBTLE, 10)
                 setPadding(dp(16), dp(12), dp(16), dp(12))
             }
+            val locGroup = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
             val locText = TextView(this).apply {
                 text = node.location
                 setTextColor(UiColors.TEXT_PRIMARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             }
-            row.addView(locText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            locGroup.addView(locText)
+
+            val tagLabel = StreamSessionManager.relayNodeBadgeLabel(node.isBuiltIn)
+            val tagPill = makePillBadge(
+                this,
+                tagLabel,
+                if (node.isBuiltIn) UiColors.EMERALD_BRIGHT else UiColors.TEXT_SECONDARY,
+                if (node.isBuiltIn) UiColors.EMERALD_SOFT else UiColors.BG_CANVAS,
+                if (node.isBuiltIn) Color.parseColor("#1D4D3F") else UiColors.BORDER_SUBTLE
+            ).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(10), dp(3), dp(10), dp(3))
+            }
+            locGroup.addView(tagPill, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(10) })
+
+            row.addView(locGroup, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
             val proto = node.transport.ifBlank { "--" }
             val rttStr = if (node.reachable && node.rttMs > 0) "${node.rttMs} ms" else "超时"
@@ -1621,7 +1736,7 @@ class MainActivity : AppCompatActivity() {
             }
             row.addView(
                 makeTabularText(this, proto, 13f, UiColors.TEXT_SECONDARY),
-                LinearLayout.LayoutParams(dp(56), LinearLayout.LayoutParams.WRAP_CONTENT)
+                LinearLayout.LayoutParams(dp(52), LinearLayout.LayoutParams.WRAP_CONTENT)
             )
             row.addView(
                 makeTabularText(this, rttStr, 15f, rttColor).apply {
