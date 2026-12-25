@@ -1,0 +1,17 @@
+<resources>
+    <style name="Theme.XboxPadZ10" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">@color/bg_canvas</item>
+        <item name="android:colorBackground">@color/bg_canvas</item>
+        <item name="android:statusBarColor">@color/bg_canvas</item>
+        <item name="android:navigationBarColor">@color/bg_canvas</item>
+        <item name="android:windowFullscreen">true</item>
+        <item name="colorPrimary">@color/emerald_accent</item>
+        <item name="colorPrimaryDark">@color/bg_canvas</item>
+        <item name="colorAccent">@color/emerald_accent</item>
+    </style>
+
+    <style name="Theme.XboxPadZ10.Stream" parent="Theme.XboxPadZ10">
+        <item name="android:windowBackground">@color/black_pure</item>
+        <item name="android:colorBackground">@color/black_pure</item>
+    </style>
+</resources>

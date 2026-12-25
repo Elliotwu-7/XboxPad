@@ -1,0 +1,15 @@
+<resources>
+    <color name="bg_canvas">#080D11</color>
+    <color name="bg_surface">#101920</color>
+    <color name="bg_surface_elevated">#16222B</color>
+    <color name="border_subtle">#1F303B</color>
+    <color name="emerald_accent">#10B981</color>
+    <color name="emerald_bright">#14CC8C</color>
+    <color name="emerald_soft">#16332B</color>
+    <color name="text_primary">#F2F7F5</color>
+    <color name="text_secondary">#9CB3AC</color>
+    <color name="text_muted">#647D75</color>
+    <color name="amber_warn">#F59E0B</color>
+    <color name="red_danger">#EF4444</color>
+    <color name="black_pure">#000000</color>
+</resources>

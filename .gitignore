@@ -42,3 +42,17 @@ HarmonyOS/signing/
 
 # macOS
 .DS_Store
+
+# Android build outputs, prebuilt Rust staticlibs & local signing keys (never commit)
+Android/.gradle/
+Android/.idea/
+Android/build/
+Android/app/build/
+Android/app/.cxx/
+Android/app/src/main/cpp/libs/
+Android/builds/
+Android/local.properties
+*.apk
+*.aab
+*.jks
+*.keystore

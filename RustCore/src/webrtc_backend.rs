@@ -1643,10 +1643,10 @@ fn apply_probe_qos(fd: std::os::unix::io::RawFd, is_ipv6: bool) -> bool {
     rc_svc == 0
 }
 
-/// Apply Interactive Video QoS on Linux / HarmonyOS (OHOS):
+/// Apply Interactive Video QoS on Linux / Android / HarmonyOS (OHOS):
 /// - `IP_TOS` / `IPV6_TCLASS` = `0x88` (DSCP AF41 -> Wi-Fi WMM AC_VI)
 /// - `SO_PRIORITY = 5` (unprivileged interactive video queue priority)
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn apply_probe_qos(fd: std::os::unix::io::RawFd, is_ipv6: bool) -> bool {
     let dscp: libc::c_int = 0x88; // DSCP AF41 (Interactive Video)
     let rc_dscp = if is_ipv6 {
@@ -2179,9 +2179,9 @@ fn apply_low_latency_udp_tuning(fd: std::os::unix::io::RawFd, is_ipv6: bool) -> 
         }
     }
 
-    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "linux", target_os = "android"))]
     let applied_qos = apply_probe_qos(fd, is_ipv6);
-    #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "linux", target_os = "android")))]
     let applied_qos = false;
 
     (applied_rcv, applied_snd, applied_qos)

@@ -1,0 +1,1 @@
+-keep class site.lynkco.xboxpad.z10.nativebridge.** { *; }
