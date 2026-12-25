@@ -1,7 +1,9 @@
 package site.lynkco.xboxpad.z10
 
+import android.view.KeyEvent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import site.lynkco.xboxpad.z10.input.GamepadController
@@ -118,5 +120,99 @@ class XboxPadUnitTest {
         assertEquals("Xbox Series X", sx.friendlyConsoleType())
         assertTrue(sx.isStandby())
         assertEquals("待机可唤醒", sx.powerDisplayText())
+    }
+
+    @Test
+    fun xboxBleMissingKlMapsBackAndScanCodesToViewAndNexus() {
+        // Xbox Series X|S BLE (045e:0b13) & Elite 2 BLE fall back to Generic.kl on E371:
+        // View sends KEYCODE_BACK / scanCode=158 (or BTN_SELECT 314)
+        assertEquals(
+            GamepadController.MappedGamepadButton.VIEW,
+            GamepadController.resolveMappedButton(
+                keyCode = KeyEvent.KEYCODE_BACK,
+                scanCode = GamepadController.SCAN_CODE_BACK,
+                fromGamepad = true
+            )
+        )
+        assertEquals(
+            GamepadController.MappedGamepadButton.VIEW,
+            GamepadController.resolveMappedButton(
+                keyCode = KeyEvent.KEYCODE_UNKNOWN,
+                scanCode = GamepadController.SCAN_CODE_BTN_SELECT,
+                fromGamepad = true
+            )
+        )
+        // Non-gamepad keyboard Back must NOT be swallowed
+        assertNull(
+            GamepadController.resolveMappedButton(
+                keyCode = KeyEvent.KEYCODE_BACK,
+                scanCode = GamepadController.SCAN_CODE_BACK,
+                fromGamepad = false
+            )
+        )
+        // Xbox Guide / Nexus sends scanCode=172 (KEY_HOMEPAGE) or 316 (BTN_MODE) or KEYCODE_BUTTON_MODE
+        assertEquals(
+            GamepadController.MappedGamepadButton.NEXUS,
+            GamepadController.resolveMappedButton(
+                keyCode = KeyEvent.KEYCODE_UNKNOWN,
+                scanCode = GamepadController.SCAN_CODE_HOMEPAGE,
+                fromGamepad = true
+            )
+        )
+        assertEquals(
+            GamepadController.MappedGamepadButton.NEXUS,
+            GamepadController.resolveMappedButton(
+                keyCode = KeyEvent.KEYCODE_UNKNOWN,
+                scanCode = GamepadController.SCAN_CODE_BTN_MODE,
+                fromGamepad = true
+            )
+        )
+        assertEquals(
+            GamepadController.MappedGamepadButton.NEXUS,
+            GamepadController.resolveMappedButton(
+                keyCode = KeyEvent.KEYCODE_BUTTON_MODE,
+                scanCode = 0,
+                fromGamepad = true
+            )
+        )
+    }
+
+    @Test
+    fun xboxBleAndSmallFlatAxesEnforceMinimumDeadzoneFloor() {
+        assertTrue(GamepadController.isXboxBleMissingKlDevice(0x045E, 0x0B13))
+        assertTrue(GamepadController.isXboxBleMissingKlDevice(0x045E, 0x0B05))
+        assertTrue(GamepadController.isXboxBleMissingKlDevice(0x045E, 0x0B22))
+        assertFalse(GamepadController.isXboxBleMissingKlDevice(0x045E, 0x0B12))
+
+        // Xbox Series BLE 045e:0b13 with tiny flat=128/32768 (0.0039) must clamp 11% drift to 0
+        val tinyFlat = 128f / 32768f
+        assertEquals(
+            0.125f,
+            GamepadController.computeEffectiveAxisDeadzone(0x045E, 0x0B13, tinyFlat, 0.06f),
+            0.0001f
+        )
+        assertEquals(
+            0f,
+            GamepadController.normalizeCenteredAxisValue(0.11f, 0x045E, 0x0B13, tinyFlat, 0.06f),
+            0.0001f
+        )
+        assertEquals(
+            -0.35f,
+            GamepadController.normalizeCenteredAxisValue(-0.35f, 0x045E, 0x0B13, tinyFlat, 0.06f),
+            0.0001f
+        )
+
+        // Any third-party joystick with range.flat < 0.08f also gets the 0.125f floor
+        assertEquals(
+            0.125f,
+            GamepadController.computeEffectiveAxisDeadzone(0x1234, 0x5678, 0.02f, 0.06f),
+            0.0001f
+        )
+        // Properly calibrated joystick with range.flat >= 0.08f keeps max(userDeadzone, flat)
+        assertEquals(
+            0.09f,
+            GamepadController.computeEffectiveAxisDeadzone(0x1234, 0x5678, 0.09f, 0.06f),
+            0.0001f
+        )
     }
 }

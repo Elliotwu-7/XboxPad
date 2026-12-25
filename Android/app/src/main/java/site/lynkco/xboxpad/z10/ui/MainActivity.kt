@@ -1,6 +1,7 @@
 package site.lynkco.xboxpad.z10.ui
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
@@ -92,6 +93,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cloudGrid: GridLayout
 
     // Gamepad Diagnostics widgets
+    private lateinit var xkeyStatusBadge: TextView
+    private lateinit var xkeyStatusDetail: TextView
+    private lateinit var xkeyOpenButton: Button
+    private lateinit var rawKeyEchoText: TextView
     private lateinit var gamepadDeviceList: LinearLayout
     private lateinit var gamepadVisualizer: GamepadVisualizerView
     private lateinit var gamepadSummaryText: TextView
@@ -145,6 +150,10 @@ class MainActivity : AppCompatActivity() {
         gamepadController.onDiagnosticsStateChanged = { state ->
             gamepadVisualizer.updateState(state)
         }
+        gamepadController.onRawKeyEvent = { info ->
+            rawKeyEchoText.text = info.formatLine()
+            rawKeyEchoText.setTextColor(UiColors.EMERALD_BRIGHT)
+        }
 
         drivingGuard = DrivingRestrictionGuard(this) { state, restricted ->
             drivingGuardOverlay.updateRestrictionState(state, restricted)
@@ -172,6 +181,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         gamepadController.register()
+        refreshXkeyStatus()
         drivingGuard.start()
         enterImmersiveMode(this)
     }
@@ -384,6 +394,7 @@ class MainActivity : AppCompatActivity() {
         if (currentTab == TAB_CLOUD && authService.hasCachedLogin() && cloudGames.isEmpty()) {
             refreshCloudGames(forceToken = false)
         } else if (currentTab == TAB_GAMEPAD) {
+            refreshXkeyStatus()
             gamepadController.refreshDevices()
         }
     }
@@ -919,9 +930,71 @@ class MainActivity : AppCompatActivity() {
     // ==================== TAB 3: Gamepad & Peripheral Diagnostics ====================
 
     private fun buildGamepadTab(): View {
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(40), dp(20), dp(40), dp(20))
+        }
+
+        // Top Xkey Bluetooth/USB Gamepad Passthrough Status Bar
+        val xkeyBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = makeCardDrawable(this@MainActivity, UiColors.BG_SURFACE, UiColors.BORDER_SUBTLE, 14)
+            setPadding(dp(22), dp(14), dp(22), dp(14))
+        }
+        val xkeyInfoCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val xkeyTopRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        xkeyTopRow.addView(TextView(this).apply {
+            text = "Xkey 蓝牙 / USB 手柄直通"
+            setTextColor(UiColors.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        })
+        xkeyStatusBadge = makePillBadge(
+            this,
+            "检测中",
+            UiColors.TEXT_SECONDARY,
+            UiColors.BG_ELEVATED,
+            UiColors.BORDER_SUBTLE
+        )
+        xkeyTopRow.addView(xkeyStatusBadge, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(12) })
+        xkeyInfoCol.addView(xkeyTopRow)
+
+        xkeyStatusDetail = makeBodyLabel(
+            this,
+            "正在检测车机 Xkey 直通服务状态",
+            13f,
+            UiColors.TEXT_SECONDARY
+        )
+        xkeyInfoCol.addView(xkeyStatusDetail, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(4) })
+        xkeyBar.addView(xkeyInfoCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        xkeyOpenButton = makePrimaryButton(this, "打开 Xkey 管理蓝牙/USB 手柄") {
+            launchXkeyApp()
+        }.apply {
+            visibility = View.GONE
+        }
+        xkeyBar.addView(xkeyOpenButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(16) })
+
+        outer.addView(xkeyBar, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+
         val split = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(40), dp(24), dp(40), dp(24))
         }
 
         // Left Column: Connected InputDevice inventory + Switches
@@ -934,13 +1007,14 @@ class MainActivity : AppCompatActivity() {
         }
         val titleStack = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleStack.addView(makeSectionHeading(this, "手柄与外设诊断"))
-        gamepadSummaryText = makeBodyLabel(this, "实时枚举蓝牙 / USB / Xkey uinput 透传外设", 13.5f)
+        gamepadSummaryText = makeBodyLabel(this, "实时枚举蓝牙 / USB / Xkey 透传外设", 13.5f)
         titleStack.addView(gamepadSummaryText, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(4) })
         leftHeader.addView(titleStack, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         leftHeader.addView(makeSecondaryButton(this, "刷新外设") {
+            refreshXkeyStatus()
             gamepadController.refreshDevices()
         })
         leftCol.addView(leftHeader)
@@ -949,7 +1023,7 @@ class MainActivity : AppCompatActivity() {
         val switchCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = makeCardDrawable(this@MainActivity, UiColors.BG_SURFACE, UiColors.BORDER_SUBTLE, 14)
-            setPadding(dp(20), dp(14), dp(20), dp(14))
+            setPadding(dp(20), dp(12), dp(20), dp(12))
         }
         diagSwapSwitch = makeSettingSwitchRow(
             switchCard,
@@ -970,7 +1044,7 @@ class MainActivity : AppCompatActivity() {
         leftCol.addView(switchCard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(16) })
+        ).apply { topMargin = dp(14) })
 
         val devScroll = ScrollView(this)
         gamepadDeviceList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -979,36 +1053,54 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.MATCH_PARENT,
             0,
             1f
-        ).apply { topMargin = dp(14) })
+        ).apply { topMargin = dp(12) })
 
         split.addView(leftCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.45f))
 
-        // Right Column: Live Gamepad Visualizer + Rumble Motor Self-Test
+        // Right Column: Live Raw Key Echo + Gamepad Visualizer + Rumble Motor Self-Test
         val rightCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(28), 0, 0, 0)
         }
         rightCol.addView(makeSectionHeading(this, "实时按键与模拟轴监控"))
         rightCol.addView(
-            makeBodyLabel(this, "按下任意物理手柄按键、扳机或推摇杆，下方坐标与亮灯实时反馈", 13.5f),
+            makeBodyLabel(this, "按下任意物理手柄按键、扳机或推摇杆，下方原始键值、坐标与亮灯实时反馈", 13.5f),
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(4) }
         )
 
+        val rawKeyCard = FrameLayout(this).apply {
+            background = makeCardDrawable(this@MainActivity, UiColors.BG_INPUT, UiColors.BORDER_SUBTLE, 10)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+        }
+        rawKeyEchoText = makeTabularText(
+            this,
+            "最近原始按键事件：等待按下任意手柄或外设按键 (keyCode=--  scanCode=--  dev=--)",
+            12.5f,
+            UiColors.TEXT_SECONDARY
+        ).apply {
+            maxLines = 1
+        }
+        rawKeyCard.addView(rawKeyEchoText)
+        rightCol.addView(rawKeyCard, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(10) })
+
         gamepadVisualizer = GamepadVisualizerView(this)
         rightCol.addView(gamepadVisualizer, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             0,
             1f
-        ).apply { topMargin = dp(14) })
+        ).apply { topMargin = dp(12) })
 
         val rumbleBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = makeCardDrawable(this@MainActivity, UiColors.BG_SURFACE, UiColors.BORDER_SUBTLE, 14)
-            setPadding(dp(20), dp(14), dp(20), dp(14))
+            setPadding(dp(20), dp(12), dp(20), dp(12))
         }
         rumbleBar.addView(
             makeBodyLabel(this, "马达震动自测", 15f, UiColors.TEXT_PRIMARY).apply {
@@ -1040,10 +1132,64 @@ class MainActivity : AppCompatActivity() {
         rightCol.addView(rumbleBar, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(14) })
+        ).apply { topMargin = dp(12) })
 
         split.addView(rightCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.55f))
-        return split
+        outer.addView(split, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            0,
+            1f
+        ).apply { topMargin = dp(16) })
+
+        refreshXkeyStatus()
+        return outer
+    }
+
+    private fun refreshXkeyStatus() {
+        val pkgInfo = try {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(XKEY_PACKAGE_NAME, 0)
+        } catch (_: PackageManager.NameNotFoundException) {
+            null
+        } catch (_: Exception) {
+            null
+        }
+
+        if (pkgInfo != null) {
+            val ver = pkgInfo.versionName?.takeIf { it.isNotBlank() } ?: "已安装"
+            xkeyStatusBadge.text = "已安装 v$ver"
+            xkeyStatusBadge.setTextColor(UiColors.EMERALD_BRIGHT)
+            xkeyStatusBadge.background = makeCardDrawable(
+                this,
+                UiColors.EMERALD_SOFT,
+                Color.parseColor("#1D4D3F"),
+                999
+            )
+            xkeyStatusDetail.text =
+                "蓝牙 BLE HOGP 与 USB HID 手柄直通就绪 · 已启用 Xbox BLE (0B13/0B05/0B22) View/西瓜键映射与 12.5% 死区保底"
+            xkeyOpenButton.visibility = View.VISIBLE
+        } else {
+            xkeyStatusBadge.text = "未安装 Xkey"
+            xkeyStatusBadge.setTextColor(UiColors.AMBER)
+            xkeyStatusBadge.background = makeCardDrawable(
+                this,
+                UiColors.AMBER_SOFT,
+                UiColors.BORDER_SUBTLE,
+                999
+            )
+            xkeyStatusDetail.text = "如需蓝牙/USB 手柄直通，请先安装并开启 Xkey"
+            xkeyOpenButton.visibility = View.GONE
+        }
+    }
+
+    private fun launchXkeyApp() {
+        val launchIntent = packageManager.getLaunchIntentForPackage(XKEY_PACKAGE_NAME)
+        if (launchIntent != null) {
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(launchIntent)
+        } else {
+            Toast.makeText(this, "无法打开 Xkey，请确认已安装 com.lynkco.xkey", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun runRumbleSelfTest(strong: Float, weak: Float, label: String) {
@@ -1794,5 +1940,6 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_INITIAL_TAB = "initial_tab"
         const val EXTRA_AUTO_LOGIN_QR = "auto_login_qr"
         const val EXTRA_AUTO_PROBE_STUN = "auto_probe_stun"
+        const val XKEY_PACKAGE_NAME = "com.lynkco.xkey"
     }
 }

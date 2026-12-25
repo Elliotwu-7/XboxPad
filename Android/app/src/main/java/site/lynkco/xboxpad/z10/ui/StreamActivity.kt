@@ -480,6 +480,17 @@ class StreamActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
         if (gamepadController.handleKeyEvent(event, diagnosticsMode = false)) {
             return true
         }
+        // Prevent Xbox BLE controllers missing .kl (045e:0b13/0b05/0b22) from closing StreamActivity via View/BACK
+        val dev = event.device
+        if (!isSelfTestMode &&
+            dev != null &&
+            GamepadController.isGamepadDevice(dev) &&
+            (event.keyCode == KeyEvent.KEYCODE_BACK ||
+                event.scanCode == GamepadController.SCAN_CODE_BACK ||
+                event.scanCode == GamepadController.SCAN_CODE_HOMEPAGE)
+        ) {
+            return true
+        }
         return super.dispatchKeyEvent(event)
     }
 

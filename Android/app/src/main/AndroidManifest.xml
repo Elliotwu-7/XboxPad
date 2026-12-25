@@ -9,6 +9,10 @@
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
+    <queries>
+        <package android:name="com.lynkco.xkey" />
+    </queries>
+
     <application
         android:allowBackup="false"
         android:hardwareAccelerated="true"

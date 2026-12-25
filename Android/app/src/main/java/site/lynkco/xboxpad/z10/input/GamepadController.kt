@@ -40,6 +40,7 @@ class GamepadController(context: Context) {
 
     var onDevicesChanged: ((List<ConnectedGamepadInfo>) -> Unit)? = null
     var onDiagnosticsStateChanged: ((GamepadInputState) -> Unit)? = null
+    var onRawKeyEvent: ((RawKeyEventInfo) -> Unit)? = null
 
     private val deviceListener = object : InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(deviceId: Int) = refreshDevices()
@@ -213,9 +214,35 @@ class GamepadController(context: Context) {
         val dev = event.device
         val fromGamepad = dev != null && isGamepadDevice(dev)
         val keyCode = event.keyCode
-        val isGamepadKey = KeyEvent.isGamepadButton(keyCode) ||
-            (fromGamepad && isDpadKey(keyCode))
-        if (!isGamepadKey) {
+        val scanCode = event.scanCode
+        val mapped = resolveMappedButton(keyCode, scanCode, fromGamepad)
+
+        if (diagnosticsMode &&
+            event.repeatCount == 0 &&
+            (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)
+        ) {
+            val devName = dev?.name ?: "Unknown#${event.deviceId}"
+            val vidPid = if (dev != null) {
+                String.format("%04X:%04X", dev.vendorId and 0xFFFF, dev.productId and 0xFFFF)
+            } else {
+                "0000:0000"
+            }
+            val actionLabel = if (event.action == KeyEvent.ACTION_DOWN) "DOWN" else "UP"
+            val mappedLabel = mapped?.displayName ?: "未映射"
+            onRawKeyEvent?.invoke(
+                RawKeyEventInfo(
+                    keyCode = keyCode,
+                    keyCodeName = KeyEvent.keyCodeToString(keyCode),
+                    scanCode = scanCode,
+                    actionLabel = actionLabel,
+                    deviceName = devName,
+                    vidPid = vidPid,
+                    mappedLabel = mappedLabel
+                )
+            )
+        }
+
+        if (mapped == null) {
             return false
         }
         if (event.repeatCount > 0) {
@@ -225,37 +252,36 @@ class GamepadController(context: Context) {
         val slot = resolveSlotForDevice(event.deviceId)
         val cur = slotRawStates[slot]
 
-        val updated = when (keyCode) {
-            KeyEvent.KEYCODE_BUTTON_A -> cur.copy(a = pressed)
-            KeyEvent.KEYCODE_BUTTON_B -> cur.copy(b = pressed)
-            KeyEvent.KEYCODE_BUTTON_X -> cur.copy(x = pressed)
-            KeyEvent.KEYCODE_BUTTON_Y -> cur.copy(y = pressed)
-            KeyEvent.KEYCODE_BUTTON_L1 -> cur.copy(leftShoulder = pressed)
-            KeyEvent.KEYCODE_BUTTON_R1 -> cur.copy(rightShoulder = pressed)
-            KeyEvent.KEYCODE_BUTTON_L2 -> if (!hasAnalogLt[slot]) cur.copy(leftTrigger = if (pressed) 1f else 0f) else cur
-            KeyEvent.KEYCODE_BUTTON_R2 -> if (!hasAnalogRt[slot]) cur.copy(rightTrigger = if (pressed) 1f else 0f) else cur
-            KeyEvent.KEYCODE_BUTTON_THUMBL -> cur.copy(leftThumb = pressed)
-            KeyEvent.KEYCODE_BUTTON_THUMBR -> cur.copy(rightThumb = pressed)
-            KeyEvent.KEYCODE_BUTTON_SELECT -> cur.copy(view = pressed)
-            KeyEvent.KEYCODE_BUTTON_START -> cur.copy(menu = pressed)
-            KeyEvent.KEYCODE_BUTTON_MODE -> cur.copy(nexus = pressed)
-            KeyEvent.KEYCODE_DPAD_UP -> {
+        val updated = when (mapped) {
+            MappedGamepadButton.A -> cur.copy(a = pressed)
+            MappedGamepadButton.B -> cur.copy(b = pressed)
+            MappedGamepadButton.X -> cur.copy(x = pressed)
+            MappedGamepadButton.Y -> cur.copy(y = pressed)
+            MappedGamepadButton.LB -> cur.copy(leftShoulder = pressed)
+            MappedGamepadButton.RB -> cur.copy(rightShoulder = pressed)
+            MappedGamepadButton.LT -> if (!hasAnalogLt[slot]) cur.copy(leftTrigger = if (pressed) 1f else 0f) else cur
+            MappedGamepadButton.RT -> if (!hasAnalogRt[slot]) cur.copy(rightTrigger = if (pressed) 1f else 0f) else cur
+            MappedGamepadButton.L3 -> cur.copy(leftThumb = pressed)
+            MappedGamepadButton.R3 -> cur.copy(rightThumb = pressed)
+            MappedGamepadButton.VIEW -> cur.copy(view = pressed)
+            MappedGamepadButton.MENU -> cur.copy(menu = pressed)
+            MappedGamepadButton.NEXUS -> cur.copy(nexus = pressed)
+            MappedGamepadButton.DPAD_UP -> {
                 updateDpadBit(dpadKeyMask, slot, 1, pressed)
                 applyMergedDpad(cur, slot)
             }
-            KeyEvent.KEYCODE_DPAD_DOWN -> {
+            MappedGamepadButton.DPAD_DOWN -> {
                 updateDpadBit(dpadKeyMask, slot, 2, pressed)
                 applyMergedDpad(cur, slot)
             }
-            KeyEvent.KEYCODE_DPAD_LEFT -> {
+            MappedGamepadButton.DPAD_LEFT -> {
                 updateDpadBit(dpadKeyMask, slot, 4, pressed)
                 applyMergedDpad(cur, slot)
             }
-            KeyEvent.KEYCODE_DPAD_RIGHT -> {
+            MappedGamepadButton.DPAD_RIGHT -> {
                 updateDpadBit(dpadKeyMask, slot, 8, pressed)
                 applyMergedDpad(cur, slot)
             }
-            else -> cur
         }
         slotRawStates[slot] = updated
         flushSlot(slot, force = true)
@@ -447,10 +473,13 @@ class GamepadController(context: Context) {
     private fun centeredAxis(event: MotionEvent, dev: InputDevice?, axis: Int): Float {
         val value = event.getAxisValue(axis)
         val range = dev?.getMotionRange(axis, event.source)
-        if (range != null && abs(value) <= range.flat) {
-            return 0f
-        }
-        return value.coerceIn(-1f, 1f)
+        return normalizeCenteredAxisValue(
+            rawValue = value,
+            vendorId = dev?.vendorId ?: 0,
+            productId = dev?.productId ?: 0,
+            axisFlat = range?.flat,
+            userDeadzone = settings.stickDeadzone
+        )
     }
 
     private fun inspectDevice(dev: InputDevice, slot: Int, isGp: Boolean): ConnectedGamepadInfo {
@@ -492,7 +521,8 @@ class GamepadController(context: Context) {
         val hasKeys = dev.hasKeys(*btnCodes)
         val supportedCount = hasKeys.count { it }
         val modeTag = if (hasKeys.getOrElse(8) { false }) "含西瓜键" else "支持组合西瓜键"
-        val btnSummary = if (isGp) "$supportedCount/${btnCodes.size} 键 ($modeTag)" else "非手柄外设"
+        val klNote = if (isXboxBleMissingKlDevice(dev.vendorId, dev.productId)) " · BLE 缺键补偿" else ""
+        val btnSummary = if (isGp) "$supportedCount/${btnCodes.size} 键 ($modeTag$klNote)" else "非手柄外设"
 
         val vibCount = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             dev.vibratorManager.vibratorIds.size
@@ -530,14 +560,125 @@ class GamepadController(context: Context) {
         }
     }
 
+    enum class MappedGamepadButton(val displayName: String) {
+        A("A"),
+        B("B"),
+        X("X"),
+        Y("Y"),
+        LB("LB"),
+        RB("RB"),
+        LT("LT"),
+        RT("RT"),
+        L3("L3"),
+        R3("R3"),
+        VIEW("VIEW"),
+        MENU("MENU"),
+        NEXUS("XBOX 西瓜键"),
+        DPAD_UP("DPAD ↑"),
+        DPAD_DOWN("DPAD ↓"),
+        DPAD_LEFT("DPAD ←"),
+        DPAD_RIGHT("DPAD →")
+    }
+
+    data class RawKeyEventInfo(
+        val keyCode: Int,
+        val keyCodeName: String,
+        val scanCode: Int,
+        val actionLabel: String,
+        val deviceName: String,
+        val vidPid: String,
+        val mappedLabel: String
+    ) {
+        fun formatLine(): String =
+            "最近原始按键事件：keyCode=$keyCode($keyCodeName)  scanCode=$scanCode  [$actionLabel → $mappedLabel]  dev=$deviceName ($vidPid)"
+    }
+
     companion object {
         private const val TAG = "GamepadCtrl"
+        const val XBOX_VENDOR_ID = 0x045E
+        val XBOX_BLE_MISSING_KL_PIDS: Set<Int> = setOf(0x0B13, 0x0B05, 0x0B22)
+        const val XBOX_BLE_MIN_DEADZONE = 0.125f
+        const val SMALL_FLAT_THRESHOLD = 0.08f
+        const val SCAN_CODE_BACK = 158
+        const val SCAN_CODE_HOMEPAGE = 172
+        const val SCAN_CODE_BTN_SELECT = 314
+        const val SCAN_CODE_BTN_MODE = 316
+
+        fun isXboxBleMissingKlDevice(vendorId: Int, productId: Int): Boolean =
+            vendorId == XBOX_VENDOR_ID && productId in XBOX_BLE_MISSING_KL_PIDS
+
+        fun computeEffectiveAxisDeadzone(
+            vendorId: Int,
+            productId: Int,
+            axisFlat: Float?,
+            userDeadzone: Float
+        ): Float {
+            val needsFloor = isXboxBleMissingKlDevice(vendorId, productId) ||
+                (axisFlat != null && axisFlat < SMALL_FLAT_THRESHOLD)
+            val floor = if (needsFloor) XBOX_BLE_MIN_DEADZONE else 0f
+            val reportedFlat = (axisFlat ?: 0f).coerceIn(0f, 0.25f)
+            return maxOf(userDeadzone.coerceIn(0f, 0.25f), floor, reportedFlat)
+        }
+
+        fun normalizeCenteredAxisValue(
+            rawValue: Float,
+            vendorId: Int,
+            productId: Int,
+            axisFlat: Float?,
+            userDeadzone: Float
+        ): Float {
+            val dz = computeEffectiveAxisDeadzone(vendorId, productId, axisFlat, userDeadzone)
+            if (abs(rawValue) <= dz) return 0f
+            return rawValue.coerceIn(-1f, 1f)
+        }
+
+        fun resolveMappedButton(
+            keyCode: Int,
+            scanCode: Int,
+            fromGamepad: Boolean
+        ): MappedGamepadButton? {
+            if (fromGamepad) {
+                if (keyCode == KeyEvent.KEYCODE_BACK ||
+                    scanCode == SCAN_CODE_BACK ||
+                    scanCode == SCAN_CODE_BTN_SELECT
+                ) {
+                    return MappedGamepadButton.VIEW
+                }
+                if (keyCode == KeyEvent.KEYCODE_BUTTON_MODE ||
+                    scanCode == SCAN_CODE_HOMEPAGE ||
+                    scanCode == SCAN_CODE_BTN_MODE
+                ) {
+                    return MappedGamepadButton.NEXUS
+                }
+            }
+            return when (keyCode) {
+                KeyEvent.KEYCODE_BUTTON_A -> MappedGamepadButton.A
+                KeyEvent.KEYCODE_BUTTON_B -> MappedGamepadButton.B
+                KeyEvent.KEYCODE_BUTTON_X -> MappedGamepadButton.X
+                KeyEvent.KEYCODE_BUTTON_Y -> MappedGamepadButton.Y
+                KeyEvent.KEYCODE_BUTTON_L1 -> MappedGamepadButton.LB
+                KeyEvent.KEYCODE_BUTTON_R1 -> MappedGamepadButton.RB
+                KeyEvent.KEYCODE_BUTTON_L2 -> MappedGamepadButton.LT
+                KeyEvent.KEYCODE_BUTTON_R2 -> MappedGamepadButton.RT
+                KeyEvent.KEYCODE_BUTTON_THUMBL -> MappedGamepadButton.L3
+                KeyEvent.KEYCODE_BUTTON_THUMBR -> MappedGamepadButton.R3
+                KeyEvent.KEYCODE_BUTTON_SELECT -> MappedGamepadButton.VIEW
+                KeyEvent.KEYCODE_BUTTON_START -> MappedGamepadButton.MENU
+                KeyEvent.KEYCODE_BUTTON_MODE -> MappedGamepadButton.NEXUS
+                KeyEvent.KEYCODE_DPAD_UP -> if (fromGamepad) MappedGamepadButton.DPAD_UP else null
+                KeyEvent.KEYCODE_DPAD_DOWN -> if (fromGamepad) MappedGamepadButton.DPAD_DOWN else null
+                KeyEvent.KEYCODE_DPAD_LEFT -> if (fromGamepad) MappedGamepadButton.DPAD_LEFT else null
+                KeyEvent.KEYCODE_DPAD_RIGHT -> if (fromGamepad) MappedGamepadButton.DPAD_RIGHT else null
+                else -> null
+            }
+        }
 
         fun isGamepadDevice(dev: InputDevice): Boolean {
             if (dev.isVirtual) return false
             val sources = dev.sources
             return (sources and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
-                (sources and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+                (sources and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
+                isXboxBleMissingKlDevice(dev.vendorId, dev.productId)
         }
 
         fun isDpadKey(keyCode: Int): Boolean =
